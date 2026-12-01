@@ -179,10 +179,8 @@ impl PaperSource for DataCiteClient {
     }
 
     async fn get_paper(&self, id: &str) -> Result<Option<PaperResult>, SourceError> {
-        let doi = ["datacite:", "doi:", "https://doi.org/"]
-            .iter()
-            .find_map(|prefix| id.strip_prefix(prefix))
-            .unwrap_or(id);
+        let doi = id.strip_prefix("datacite:").unwrap_or(id);
+        let doi = doi.strip_prefix("doi:").unwrap_or(doi);
         if !doi.starts_with("10.") {
             return Ok(None);
         }
@@ -209,8 +207,9 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
 
-    // Recorded from GET /dois?query=biological autoluminescence, trimmed to two records.
-    const SAMPLE: &str = r#"{"data":[{"id":"10.5281/zenodo.4382343","type":"dois","attributes":{"doi":"10.5281/zenodo.4382343","creators":[{"nameType":"Personal","givenName":"Michal","familyName":"Cifra","name":"Cifra, Michal"},{"name":"Kateřina Červinková"}],"titles":[{"title":"Raw data for the paper on biological autoluminescence from yeast cells culture"}],"publisher":"Zenodo","publicationYear":2020,"dates":[{"date":"2020-12-21","dateType":"Issued"}],"descriptions":[{"descriptionType":"Abstract","description":"raw data of the paper on biological autoluminescence from yeast cells culture"}],"url":"https://zenodo.org/record/4382343"}},{"id":"10.25824/redu/d31ynl","type":"dois","attributes":{"doi":"10.25824/redu/d31ynl","creators":[],"titles":[{"title":"todas Naturws_2012.pdf"}],"publisher":"Repositório de Dados de Pesquisa da Unicamp","publicationYear":2024,"dates":[{"date":"2024","dateType":"Issued"}],"descriptions":[],"url":"https://redu.unicamp.br/file.xhtml?persistentId=doi:10.25824/redu/D31YNL"}}],"meta":{"total":3}}"#;
+    // Recorded from api.datacite.org: two hits for "biological autoluminescence", plus
+    // 10.5281/zenodo.13858397, which has no description. Unused attributes dropped.
+    const SAMPLE: &str = r#"{"data":[{"id":"10.5281/zenodo.4382343","type":"dois","attributes":{"doi":"10.5281/zenodo.4382343","creators":[{"nameType":"Personal","affiliation":["Institute of Photonics and Electronics of the Czech Academy of Sciences"],"givenName":"Michal","familyName":"Cifra","name":"Cifra, Michal","nameIdentifiers":[{"nameIdentifierScheme":"ORCID","schemeUri":"https://orcid.org","nameIdentifier":"https://orcid.org/0000-0002-8853-9523"}]},{"nameType":"Personal","affiliation":["Institute of Photonics and Electronics of the Czech Academy of Sciences"],"givenName":"Petra","familyName":"Vahalová","name":"Vahalová, Petra","nameIdentifiers":[]},{"affiliation":["Institute of Photonics and Electronics of the Czech Academy of Sciences"],"name":"Kateřina Červinková","nameIdentifiers":[]}],"titles":[{"title":"Raw data for the paper on biological autoluminescence from yeast cells culture"}],"publisher":"Zenodo","publicationYear":2020,"dates":[{"date":"2020-12-21","dateType":"Issued"}],"descriptions":[{"descriptionType":"Abstract","description":"raw data of the paper on biological autoluminescence from yeast cells culture"}],"url":"https://zenodo.org/record/4382343"}},{"id":"10.25824/redu/d31ynl","type":"dois","attributes":{"doi":"10.25824/redu/d31ynl","creators":[{"nameType":"Personal","affiliation":["(Universidade Estadual de Campinas. Faculdade de Tecnologia)"],"givenName":"Cristiano De Mello","familyName":"Gallep","name":"Gallep, Cristiano De Mello","nameIdentifiers":[{"nameIdentifierScheme":"ORCID","schemeUri":"https://orcid.org","nameIdentifier":"https://orcid.org/0000-0003-2261-9560"}]}],"titles":[{"title":"todas Naturws_2012.pdf"}],"publisher":"Repositório de Dados de Pesquisa da Unicamp","publicationYear":2024,"dates":[{"date":"2024","dateType":"Issued"}],"descriptions":[{"descriptionType":"Abstract","description":"Biological autoluminescence of seedlings and local gravimetric tide data, 2007-2009"}],"url":"https://redu.unicamp.br/file.xhtml?persistentId=doi:10.25824/redu/D31YNL"}},{"id":"10.5281/zenodo.13858397","type":"dois","attributes":{"doi":"10.5281/zenodo.13858397","creators":[{"name":"Hector, Torres","nameType":"Personal","givenName":"Torres","familyName":"Hector","nameIdentifiers":[],"affiliation":[]}],"titles":[{"title":"Ocean surface temperature"}],"publisher":"Zenodo","publicationYear":2024,"dates":[{"date":"2024-09-30","dateType":"Issued"},{"date":"2024-09-29","dateType":"Available"}],"descriptions":[],"url":"https://zenodo.org/doi/10.5281/zenodo.13858397"}}]}"#;
 
     #[test]
     fn parses_recorded_response() {
@@ -220,7 +219,10 @@ mod tests {
         assert_eq!(p.id, "datacite:10.5281/zenodo.4382343");
         assert_eq!(p.doi.as_deref(), Some("10.5281/zenodo.4382343"));
         assert!(p.title.starts_with("Raw data for the paper"));
-        assert_eq!(p.authors, vec!["Michal Cifra", "Kateřina Červinková"]);
+        assert_eq!(
+            p.authors,
+            vec!["Michal Cifra", "Petra Vahalová", "Kateřina Červinková"]
+        );
         assert_eq!(p.year, Some(2020));
         assert_eq!(p.published_at.as_deref(), Some("2020-12-21"));
         assert_eq!(p.url, "https://zenodo.org/record/4382343");
@@ -231,7 +233,12 @@ mod tests {
         assert_eq!(papers[1].published_at.as_deref(), Some("2024-01-01"));
         assert_eq!(
             papers[1].abstract_text.as_deref(),
-            Some("[DataCite publisher: Repositório de Dados de Pesquisa da Unicamp]")
+            Some("Biological autoluminescence of seedlings and local gravimetric tide data, 2007-2009\n\n[DataCite publisher: Repositório de Dados de Pesquisa da Unicamp]")
+        );
+        assert_eq!(papers[1].authors, vec!["Cristiano De Mello Gallep"]);
+        assert_eq!(
+            papers[2].abstract_text.as_deref(),
+            Some("[DataCite publisher: Zenodo]")
         );
     }
 
