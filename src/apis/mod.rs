@@ -2,6 +2,7 @@ pub mod ads;
 pub mod aixiv;
 pub mod arxiv;
 pub mod crossref;
+pub mod datacite;
 pub mod doaj;
 pub mod europepmc;
 pub mod hexagon;

@@ -28,7 +28,9 @@ use index::LocalIndex;
 struct SearchPapersParams {
     #[schemars(description = "Search query string")]
     query: String,
-    #[schemars(description = "Filter to specific sources (e.g. [\"arxiv\", \"inspire\"])")]
+    #[schemars(
+        description = "Filter to specific sources (e.g. [\"arxiv\", \"inspire\"]); [\"datacite\"] searches datasets"
+    )]
     sources: Option<Vec<String>>,
     #[schemars(description = "Maximum results to return (default 10, max 100)")]
     max_results: Option<u32>,
@@ -879,7 +881,7 @@ impl ServerHandler for PaperSearchServer {
             .with_instructions(
                 "Search, index, and retrieve scientific papers across open journals. \
                  Supports arXiv, INSPIRE-HEP, Semantic Scholar, OpenAlex, CrossRef, \
-                 NASA ADS, Europe PMC, DOAJ, Hexagon, and opt-in viXra and aiXiv. Local hybrid search with \
+                 NASA ADS, Europe PMC, DOAJ, Hexagon, DataCite (datasets, only when named in sources), and opt-in viXra and aiXiv. Local hybrid search with \
                  BM25 + SPECTER2 embeddings. Can create browser-mediated institutional \
                  access URLs when a library proxy is configured; credentials never pass \
                  through the MCP server.",
@@ -919,6 +921,8 @@ fn source_from_prefixed_id(id: &str) -> Option<&'static str> {
         Some("europepmc")
     } else if id.starts_with("doaj:") {
         Some("doaj")
+    } else if id.starts_with("datacite:") {
+        Some("datacite")
     } else if id.starts_with("vixra:") {
         Some("vixra")
     } else if id.starts_with("hexagon:") {
@@ -998,6 +1002,10 @@ mod tests {
         );
         assert_eq!(source_from_prefixed_id("pmid:12345"), Some("europepmc"));
         assert_eq!(source_from_prefixed_id("openalex:W123"), Some("openalex"));
+        assert_eq!(
+            source_from_prefixed_id("datacite:10.5281/zenodo.4382343"),
+            Some("datacite")
+        );
     }
 
     #[test]
