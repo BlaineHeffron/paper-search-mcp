@@ -1,4 +1,7 @@
-use super::{normalize_date_string, PaperResult, PaperSource, SearchOptions, SearchSort, SourceError};
+use super::{
+    normalize_date_string, PaperResult, PaperSource, Relations, SearchOptions, SearchSort,
+    SourceError,
+};
 use async_trait::async_trait;
 use serde::Deserialize;
 
@@ -6,6 +9,7 @@ const BASE_URL: &str = "https://www.ebi.ac.uk/europepmc/webservices/rest";
 
 pub struct EuropePmcClient {
     client: reqwest::Client,
+    base: String,
 }
 
 impl EuropePmcClient {
@@ -15,6 +19,7 @@ impl EuropePmcClient {
                 .user_agent("paper-search-mcp/0.1")
                 .build()
                 .unwrap(),
+            base: BASE_URL.to_string(),
         }
     }
 }
@@ -100,7 +105,7 @@ impl PaperSource for EuropePmcClient {
     ) -> Result<Vec<PaperResult>, SourceError> {
         let query = europepmc_query(query, options);
         let page_size = max_results.min(100).to_string();
-        let mut request = self.client.get(format!("{}/search", BASE_URL)).query(&[
+        let mut request = self.client.get(format!("{}/search", self.base)).query(&[
             ("query", query.as_str()),
             ("resultType", "core"),
             ("format", "json"),
@@ -121,21 +126,30 @@ impl PaperSource for EuropePmcClient {
     }
 
     async fn get_paper(&self, id: &str) -> Result<Option<PaperResult>, SourceError> {
-        let pmid = id.strip_prefix("pmid:").unwrap_or(id);
-        let results = self
-            .search(&format!("EXT_ID:{}", pmid), 1, &SearchOptions::default())
-            .await?;
+        let query = match id.strip_prefix("doi:") {
+            Some(doi) => format!("DOI:{}", doi),
+            None => format!("EXT_ID:{}", id.strip_prefix("pmid:").unwrap_or(id)),
+        };
+        let results = self.search(&query, 1, &SearchOptions::default()).await?;
         Ok(results.into_iter().next())
     }
 
-    async fn get_citations(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
+    /// One page of up to 100 (the search page cap); Europe PMC's hit count is not surfaced.
+    async fn get_citations(
+        &self,
+        id: &str,
+        limit: u32,
+        _also_cites: &[String],
+        _search: Option<&str>,
+    ) -> Result<Relations, SourceError> {
         let pmid = id.strip_prefix("pmid:").unwrap_or(id);
-        self.search(&format!("CITES:{}", pmid), 25, &SearchOptions::default())
-            .await
-    }
-
-    async fn get_references(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
+        let results = self
+            .search(&format!("CITES:{}", pmid), limit, &SearchOptions::default())
+            .await?;
+        Ok(Relations {
+            total: None,
+            results,
+        })
     }
 }
 
@@ -153,5 +167,33 @@ fn europepmc_query(query: &str, options: &SearchOptions) -> String {
                 .to_string();
             format!("({}) AND FIRST_PDATE:[{} TO {}]", query, from, to)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_paper_by_doi_returns_abstract() {
+        let (base, _) = super::super::fixture_server(vec![(
+            "query=DOI%3A10.1038%2Fs41598-021-89753-9&",
+            include_str!("../../tests/fixtures/europepmc_doi.json"),
+        )])
+        .await;
+        let client = EuropePmcClient {
+            client: reqwest::Client::new(),
+            base,
+        };
+        let p = client
+            .get_paper("doi:10.1038/s41598-021-89753-9")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.doi.as_deref(), Some("10.1038/s41598-021-89753-9"));
+        assert!(p
+            .abstract_text
+            .unwrap()
+            .starts_with("Nowadays, modern medicine is looking for new"));
     }
 }

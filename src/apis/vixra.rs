@@ -83,13 +83,6 @@ impl PaperSource for VixraClient {
         let html = self.client.get(&url).send().await?.text().await?;
         Ok(parse_paper_page(&html, vixra_id))
     }
-
-    async fn get_citations(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
-    async fn get_references(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
 }
 
 #[derive(Clone, Debug)]

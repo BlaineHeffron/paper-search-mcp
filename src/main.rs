@@ -60,6 +60,34 @@ struct RelationParams {
     id: String,
     #[schemars(description = "Specific source to query")]
     source: Option<String>,
+    #[schemars(
+        description = "Records to return, 1 to 10000 (default 25); pages through the source"
+    )]
+    limit: Option<u32>,
+}
+
+/// get_citations/get_references output: the answering source and its total ahead of the records.
+#[derive(Default, serde::Serialize)]
+struct RelationOutput {
+    source: Option<String>,
+    #[serde(flatten)]
+    relations: apis::Relations,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CitationParams {
+    #[serde(flatten)]
+    relation: RelationParams,
+    #[schemars(
+        description = "More paper IDs; return only works citing id and every one of these (OpenAlex only)"
+    )]
+    also_cites: Option<Vec<String>>,
+    #[schemars(
+        description = "Text query the citing works must match, applied by the source (OpenAlex only)"
+    )]
+    query: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -347,7 +375,12 @@ impl PaperSearchServer {
                 }
             }
             match src.get_paper(id).await {
-                Ok(Some(paper)) => {
+                Ok(Some(mut paper)) => {
+                    let doi = id.strip_prefix("doi:").filter(|_| params.source.is_none());
+                    if let (None, Some(doi)) = (&paper.abstract_text, doi) {
+                        paper.abstract_text =
+                            abstract_for_doi(&self.sources, src.name(), doi).await;
+                    }
                     let json = serde_json::to_string_pretty(&paper)
                         .map_err(|e| McpError::internal_error(format!("{}", e), None))?;
                     return Ok(CallToolResult::success(vec![ContentBlock::text(json)]));
@@ -366,34 +399,37 @@ impl PaperSearchServer {
         ))]))
     }
 
-    #[tool(description = "Get papers that cite a given paper")]
+    #[tool(
+        description = "Get papers that cite a given paper, with the source's total count. also_cites narrows to works citing all given papers; query filters them by text (both OpenAlex only)"
+    )]
     async fn get_citations(
         &self,
-        Parameters(params): Parameters<RelationParams>,
+        Parameters(params): Parameters<CitationParams>,
     ) -> Result<CallToolResult, McpError> {
-        let results = self
-            .query_relation(&params.id, params.source.as_deref(), |src, id| {
-                Box::pin(src.get_citations(id))
-            })
-            .await;
-        let json = serde_json::to_string_pretty(&results)
-            .map_err(|e| McpError::internal_error(format!("{}", e), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        let also_cites = params.also_cites.unwrap_or_default();
+        let mut p = params.relation;
+        if !also_cites.is_empty() || params.query.is_some() {
+            if p.source
+                .as_deref()
+                .is_some_and(|s| !s.eq_ignore_ascii_case("openalex"))
+            {
+                return Err(McpError::invalid_params(
+                    "also_cites and query are only supported by source openalex".to_string(),
+                    None,
+                ));
+            }
+            p.source = Some("openalex".to_string());
+        }
+        let search = params.query.as_deref();
+        json_result(&self.query_relation(&p, Some((&also_cites, search))).await)
     }
 
-    #[tool(description = "Get papers referenced by a given paper")]
+    #[tool(description = "Get papers referenced by a given paper, with the source's total count")]
     async fn get_references(
         &self,
         Parameters(params): Parameters<RelationParams>,
     ) -> Result<CallToolResult, McpError> {
-        let results = self
-            .query_relation(&params.id, params.source.as_deref(), |src, id| {
-                Box::pin(src.get_references(id))
-            })
-            .await;
-        let json = serde_json::to_string_pretty(&results)
-            .map_err(|e| McpError::internal_error(format!("{}", e), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        json_result(&self.query_relation(&params, None).await)
     }
 
     #[tool(
@@ -817,41 +853,53 @@ impl PaperSearchServer {
 }
 
 impl PaperSearchServer {
-    /// Helper: query citations or references from the best matching source.
-    async fn query_relation<F>(
+    /// Citations (when `cites` holds also_cites and query) or references from the first
+    /// source that returns records, with that source's total.
+    async fn query_relation(
         &self,
-        id: &str,
-        source: Option<&str>,
-        f: F,
-    ) -> Vec<apis::PaperResult>
-    where
-        F: for<'a> Fn(
-            &'a Arc<dyn PaperSource>,
-            &'a str,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<Vec<apis::PaperResult>, apis::SourceError>>
-                    + Send
-                    + 'a,
-            >,
-        >,
-    {
+        p: &RelationParams,
+        cites: Option<(&[String], Option<&str>)>,
+    ) -> RelationOutput {
+        let limit = p.limit.unwrap_or(25).clamp(1, 10_000);
+        let mut out = RelationOutput::default();
+        let mut queried = false;
         for src in self.sources.iter() {
-            if let Some(target) = source {
+            if let Some(target) = p.source.as_deref() {
                 if !src.name().eq_ignore_ascii_case(target) {
                     continue;
                 }
             }
-            match f(src, id).await {
-                Ok(results) if !results.is_empty() => return results,
-                Ok(_) => continue,
+            queried = true;
+            let result = match cites {
+                Some((also, search)) => src.get_citations(&p.id, limit, also, search).await,
+                None => src.get_references(&p.id, limit).await,
+            };
+            match result {
+                Ok(r) if !r.results.is_empty() => {
+                    return RelationOutput {
+                        source: Some(src.name().to_string()),
+                        relations: r,
+                        errors: Vec::new(),
+                    }
+                }
+                Ok(r) if r.total.is_some() && out.source.is_none() => {
+                    out.source = Some(src.name().to_string());
+                    out.relations = r;
+                }
+                Ok(_) => {}
                 Err(e) => {
                     tracing::warn!("Source {} failed: {}", src.name(), e);
-                    continue;
+                    out.errors.push(format!("{}: {}", src.name(), e));
                 }
             }
         }
-        Vec::new()
+        if !queried {
+            out.errors.push(format!(
+                "source {} is not enabled",
+                p.source.as_deref().unwrap_or("")
+            ));
+        }
+        out
     }
 }
 
@@ -964,6 +1012,38 @@ fn institutional_target_url(doi: Option<String>, url: Option<String>) -> Result<
     }
 }
 
+/// Sources whose get_paper resolves a `doi:` ID and can return an abstract.
+const DOI_ABSTRACT_SOURCES: [&str; 4] = ["doaj", "europepmc", "semantic_scholar", "datacite"];
+
+/// An abstract another source holds for `doi`, labelled with that source. Only a record
+/// carrying the same DOI counts.
+async fn abstract_for_doi(
+    sources: &[Arc<dyn PaperSource>],
+    found_by: &str,
+    doi: &str,
+) -> Option<String> {
+    let id = format!("doi:{doi}");
+    for src in sources
+        .iter()
+        .filter(|s| s.name() != found_by && DOI_ABSTRACT_SOURCES.contains(&s.name()))
+    {
+        match src.get_paper(&id).await {
+            Ok(Some(p))
+                if p.doi
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(doi)) =>
+            {
+                if let Some(text) = p.abstract_text {
+                    return Some(format!("{text}\n\n[abstract from {}]", src.name()));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Source {} failed for abstract lookup: {}", src.name(), e),
+        }
+    }
+    None
+}
+
 fn json_result<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     let json = serde_json::to_string_pretty(value)
         .map_err(|_| McpError::internal_error("Serialization failed".to_string(), None))?;
@@ -991,7 +1071,63 @@ fn unavailable_session_status(
 
 #[cfg(test)]
 mod tests {
-    use super::source_from_prefixed_id;
+    use super::{abstract_for_doi, apis, source_from_prefixed_id, Arc, PaperSource};
+
+    /// A source whose get_paper returns one fixed record.
+    struct Fixed(&'static str, Option<&'static str>, Option<&'static str>);
+
+    #[async_trait::async_trait]
+    impl PaperSource for Fixed {
+        fn name(&self) -> &str {
+            self.0
+        }
+        async fn search(
+            &self,
+            _: &str,
+            _: u32,
+            _: &apis::SearchOptions,
+        ) -> Result<Vec<apis::PaperResult>, apis::SourceError> {
+            Ok(vec![])
+        }
+        async fn get_paper(&self, _: &str) -> Result<Option<apis::PaperResult>, apis::SourceError> {
+            Ok(Some(apis::PaperResult {
+                id: String::new(),
+                title: String::new(),
+                authors: vec![],
+                abstract_text: self.2.map(String::from),
+                year: None,
+                source: self.0.to_string(),
+                doi: self.1.map(String::from),
+                arxiv_id: None,
+                url: String::new(),
+                pdf_url: None,
+                citation_count: None,
+                published_at: None,
+                ranking_date: None,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn abstract_comes_from_another_source_with_the_same_doi() {
+        let doi = "10.1038/s41598-021-89753-9";
+        let sources: Vec<Arc<dyn PaperSource>> = vec![
+            Arc::new(Fixed("crossref", Some(doi), Some("ignored: found_by"))),
+            Arc::new(Fixed("doaj", Some("10.1/other"), Some("wrong paper"))),
+            Arc::new(Fixed("arxiv", Some(doi), Some("not asked: no DOI lookup"))),
+            Arc::new(Fixed("openalex", Some(doi), None)),
+            Arc::new(Fixed(
+                "europepmc",
+                Some("10.1038/S41598-021-89753-9"),
+                Some("Text."),
+            )),
+        ];
+        assert_eq!(
+            abstract_for_doi(&sources, "crossref", doi).await.as_deref(),
+            Some("Text.\n\n[abstract from europepmc]")
+        );
+        assert_eq!(abstract_for_doi(&sources[..4], "crossref", doi).await, None);
+    }
 
     #[test]
     fn prefixed_ids_route_to_existing_sources() {

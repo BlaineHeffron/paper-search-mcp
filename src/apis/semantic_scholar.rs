@@ -1,12 +1,20 @@
-use super::{normalize_date_string, PaperResult, PaperSource, SearchOptions, SourceError};
+use super::{
+    normalize_date_string, page_through, PaperResult, PaperSource, Relations, SearchOptions,
+    SourceError,
+};
 use async_trait::async_trait;
 use serde::Deserialize;
 
 const BASE_URL: &str = "https://api.semanticscholar.org/graph/v1";
+/// Largest page the citations and references endpoints serve.
+const PAGE_MAX: u32 = 1000;
+/// Those endpoints require offset + limit < 10000.
+const WINDOW: u32 = 9999;
 
 pub struct SemanticScholarClient {
     client: reqwest::Client,
     api_key: Option<String>,
+    base: String,
 }
 
 impl SemanticScholarClient {
@@ -17,7 +25,60 @@ impl SemanticScholarClient {
                 .build()
                 .unwrap(),
             api_key,
+            base: BASE_URL.to_string(),
         }
+    }
+
+    /// Pages `/paper/{id}/{kind}` until `limit` edges or the list ends; the total is the
+    /// paper's citationCount or referenceCount, as the edge endpoints report none.
+    async fn edges(
+        &self,
+        id: &str,
+        kind: &str,
+        limit: u32,
+        page_max: u32,
+    ) -> Result<Relations, SourceError> {
+        let paper_id = id.strip_prefix("s2:").unwrap_or(id);
+        let (edge, count) = match kind {
+            "citations" => ("citingPaper", "citationCount"),
+            _ => ("citedPaper", "referenceCount"),
+        };
+        let url = format!("{}/paper/{}/{}", self.base, paper_id, kind);
+        let fields = format!("{}.{}", edge, FIELDS);
+        let mut out = page_through(limit, page_max, WINDOW, |offset, n| {
+            let req = self.add_auth(self.client.get(&url).query(&[
+                ("fields", fields.clone()),
+                ("offset", offset.to_string()),
+                ("limit", n.to_string()),
+            ]));
+            async move {
+                let resp: S2CitationResponse = req.send().await?.error_for_status()?.json().await?;
+                let data = resp.data.unwrap_or_default();
+                let papers = data
+                    .iter()
+                    .filter_map(|e| {
+                        let p: S2Paper = serde_json::from_value(e.paper.get(edge)?.clone()).ok()?;
+                        Some(s2_to_paper(&p))
+                    })
+                    .collect();
+                Ok((papers, data.len(), None))
+            }
+        })
+        .await?;
+        out.total = match self
+            .add_auth(self.client.get(format!("{}/paper/{}", self.base, paper_id)))
+            .query(&[("fields", count)])
+            .send()
+            .await
+        {
+            Ok(r) => r
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| v[count].as_u64()),
+            Err(_) => None,
+        };
+        Ok(out)
     }
 
     fn add_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -123,7 +184,7 @@ impl PaperSource for SemanticScholarClient {
         max_results: u32,
         _options: &SearchOptions,
     ) -> Result<Vec<PaperResult>, SourceError> {
-        let url = format!("{}/paper/search", BASE_URL);
+        let url = format!("{}/paper/search", self.base);
         let limit = max_results.min(100).to_string();
         let resp: S2SearchResponse = self
             .add_auth(self.client.get(&url).query(&[
@@ -145,7 +206,7 @@ impl PaperSource for SemanticScholarClient {
 
     async fn get_paper(&self, id: &str) -> Result<Option<PaperResult>, SourceError> {
         let paper_id = id.strip_prefix("s2:").unwrap_or(id);
-        let url = format!("{}/paper/{}", BASE_URL, paper_id);
+        let url = format!("{}/paper/{}", self.base, paper_id);
         let resp = self
             .add_auth(self.client.get(&url).query(&[("fields", FIELDS)]))
             .send()
@@ -157,57 +218,84 @@ impl PaperSource for SemanticScholarClient {
         Ok(Some(s2_to_paper(&paper)))
     }
 
-    async fn get_citations(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        let paper_id = id.strip_prefix("s2:").unwrap_or(id);
-        let url = format!("{}/paper/{}/citations", BASE_URL, paper_id);
-        let fields = format!("citingPaper.{}", FIELDS);
-        let resp: S2CitationResponse = self
-            .add_auth(
-                self.client
-                    .get(&url)
-                    .query(&[("fields", fields.as_str()), ("limit", "25")]),
-            )
-            .send()
-            .await?
-            .json()
-            .await?;
-        let papers: Vec<PaperResult> = resp
-            .data
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|edge| {
-                let val = edge.paper.get("citingPaper")?;
-                let p: S2Paper = serde_json::from_value(val.clone()).ok()?;
-                Some(s2_to_paper(&p))
-            })
-            .collect();
-        Ok(papers)
+    async fn get_citations(
+        &self,
+        id: &str,
+        limit: u32,
+        _also_cites: &[String],
+        _search: Option<&str>,
+    ) -> Result<Relations, SourceError> {
+        self.edges(id, "citations", limit, PAGE_MAX).await
     }
 
-    async fn get_references(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        let paper_id = id.strip_prefix("s2:").unwrap_or(id);
-        let url = format!("{}/paper/{}/references", BASE_URL, paper_id);
-        let fields = format!("citedPaper.{}", FIELDS);
-        let resp: S2CitationResponse = self
-            .add_auth(
-                self.client
-                    .get(&url)
-                    .query(&[("fields", fields.as_str()), ("limit", "25")]),
-            )
-            .send()
-            .await?
-            .json()
-            .await?;
-        let papers: Vec<PaperResult> = resp
-            .data
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|edge| {
-                let val = edge.paper.get("citedPaper")?;
-                let p: S2Paper = serde_json::from_value(val.clone()).ok()?;
-                Some(s2_to_paper(&p))
-            })
-            .collect();
-        Ok(papers)
+    async fn get_references(&self, id: &str, limit: u32) -> Result<Relations, SourceError> {
+        self.edges(id, "references", limit, PAGE_MAX).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn citations_page_until_limit_and_report_total() {
+        let (base, seen) = super::super::fixture_server(vec![
+            (
+                "offset=0&limit=2",
+                include_str!("../../tests/fixtures/s2_citations_offset0.json"),
+            ),
+            (
+                "offset=2&limit=2",
+                include_str!("../../tests/fixtures/s2_citations_offset2_limit2.json"),
+            ),
+            (
+                "fields=citationCount",
+                include_str!("../../tests/fixtures/s2_citation_count.json"),
+            ),
+        ])
+        .await;
+        let client = SemanticScholarClient {
+            client: reqwest::Client::new(),
+            api_key: None,
+            base,
+        };
+        let r = client
+            .edges("doi:10.1016/j.jphotobiol.2014.02.009", "citations", 3, 2)
+            .await
+            .unwrap();
+        let ids: Vec<_> = r.results.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "s2:e5a5ca244c93d842ca19d3ff5f1fa247eaa711a5",
+                "s2:bfb5e19f4bca6398d20d51213e7c35d4f364c6bc",
+                "s2:457c74c386ee1a0a68c4e67cf9d9c0d4ae1d4be7"
+            ]
+        );
+        assert_eq!(r.total, Some(257));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "two pages and the count, nothing more"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_page_is_an_error_not_the_end_of_the_list() {
+        // Page 2 is unrouted, so the fixture server answers it with a 404.
+        let (base, _) = super::super::fixture_server(vec![(
+            "offset=0&limit=2",
+            include_str!("../../tests/fixtures/s2_citations_offset0.json"),
+        )])
+        .await;
+        let client = SemanticScholarClient {
+            client: reqwest::Client::new(),
+            api_key: None,
+            base,
+        };
+        assert!(client
+            .edges("doi:10.1016/j.jphotobiol.2014.02.009", "citations", 3, 2)
+            .await
+            .is_err());
     }
 }

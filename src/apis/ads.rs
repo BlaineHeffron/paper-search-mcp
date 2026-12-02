@@ -1,4 +1,7 @@
-use super::{normalize_date_string, PaperResult, PaperSource, SearchOptions, SourceError};
+use super::{
+    normalize_date_string, page_through, PaperResult, PaperSource, Relations, SearchOptions,
+    SourceError,
+};
 use async_trait::async_trait;
 use serde::Deserialize;
 
@@ -28,6 +31,8 @@ struct AdsResponse {
 #[derive(Deserialize)]
 struct AdsBody {
     docs: Vec<AdsDoc>,
+    #[serde(rename = "numFound")]
+    num_found: Option<u64>,
 }
 #[derive(Deserialize)]
 struct AdsDoc {
@@ -119,47 +124,52 @@ impl PaperSource for AdsClient {
         Ok(resp.response.docs.first().map(doc_to_paper))
     }
 
-    async fn get_citations(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        let bibcode = id.strip_prefix("ads:").unwrap_or(id);
-        let q = format!("citations(bibcode:{})", bibcode);
-        let resp: AdsResponse = self
-            .client
-            .get(&format!("{}/search/query", BASE_URL))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .query(&[
-                ("q", q.as_str()),
-                (
-                    "fl",
-                    "bibcode,title,author,abstract,year,date,doi,citation_count",
-                ),
-                ("rows", "25"),
-            ])
-            .send()
-            .await?
-            .json()
-            .await?;
-        Ok(resp.response.docs.iter().map(doc_to_paper).collect())
+    async fn get_citations(
+        &self,
+        id: &str,
+        limit: u32,
+        _also_cites: &[String],
+        _search: Option<&str>,
+    ) -> Result<Relations, SourceError> {
+        self.relation("citations", id, limit).await
     }
 
-    async fn get_references(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
+    async fn get_references(&self, id: &str, limit: u32) -> Result<Relations, SourceError> {
+        self.relation("references", id, limit).await
+    }
+}
+
+impl AdsClient {
+    /// Pages `op(bibcode:…)` 2000 rows (ADS's maximum) at a time.
+    async fn relation(&self, op: &str, id: &str, limit: u32) -> Result<Relations, SourceError> {
         let bibcode = id.strip_prefix("ads:").unwrap_or(id);
-        let q = format!("references(bibcode:{})", bibcode);
-        let resp: AdsResponse = self
-            .client
-            .get(&format!("{}/search/query", BASE_URL))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .query(&[
-                ("q", q.as_str()),
-                (
-                    "fl",
-                    "bibcode,title,author,abstract,year,date,doi,citation_count",
-                ),
-                ("rows", "25"),
-            ])
-            .send()
-            .await?
-            .json()
-            .await?;
-        Ok(resp.response.docs.iter().map(doc_to_paper).collect())
+        let q = format!("{}(bibcode:{})", op, bibcode);
+        page_through(limit, 2000, u32::MAX, |start, rows| {
+            let req = self
+                .client
+                .get(format!("{}/search/query", BASE_URL))
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .query(&[
+                    ("q", q.clone()),
+                    (
+                        "fl",
+                        "bibcode,title,author,abstract,year,date,doi,citation_count".to_string(),
+                    ),
+                    ("rows", rows.to_string()),
+                    ("start", start.to_string()),
+                    // Unsorted pages overlap; bibcode makes the order total.
+                    ("sort", "date desc, bibcode desc".to_string()),
+                ]);
+            async move {
+                let resp: AdsResponse = req.send().await?.error_for_status()?.json().await?;
+                let docs = resp.response.docs;
+                Ok((
+                    docs.iter().map(doc_to_paper).collect(),
+                    docs.len(),
+                    resp.response.num_found,
+                ))
+            }
+        })
+        .await
     }
 }

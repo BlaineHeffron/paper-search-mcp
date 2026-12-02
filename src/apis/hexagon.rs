@@ -154,13 +154,6 @@ impl PaperSource for HexagonClient {
         }
         parse_single_work(&resp.error_for_status()?.text().await?).map(Some)
     }
-
-    async fn get_citations(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
-    async fn get_references(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
 }
 
 /// Query by the longest term (likely the most selective), since q is a phrase match.
