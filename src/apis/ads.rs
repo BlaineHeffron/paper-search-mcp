@@ -157,6 +157,8 @@ impl AdsClient {
                     ),
                     ("rows", rows.to_string()),
                     ("start", start.to_string()),
+                    // Unsorted pages overlap; bibcode makes the order total.
+                    ("sort", "date desc, bibcode desc".to_string()),
                 ]);
             async move {
                 let resp: AdsResponse = req.send().await?.error_for_status()?.json().await?;

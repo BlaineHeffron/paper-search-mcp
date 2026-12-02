@@ -91,13 +91,20 @@ pub struct SearchOptions {
 #[derive(Debug, Error)]
 pub enum SourceError {
     #[error("HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("Parse error: {0}")]
     Parse(String),
     #[error("API error: {0}")]
     Api(String),
     #[error("Missing API key: {0}")]
     MissingKey(String),
+}
+
+impl From<reqwest::Error> for SourceError {
+    /// Drops the request URL, which can carry credentials such as OpenAlex's api_key.
+    fn from(e: reqwest::Error) -> Self {
+        SourceError::Http(e.without_url())
+    }
 }
 
 #[async_trait]

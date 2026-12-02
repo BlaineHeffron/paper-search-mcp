@@ -298,6 +298,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn errors_do_not_carry_the_api_key() {
+        let (base, _) = super::super::fixture_server(vec![]).await;
+        let client = OpenAlexClient {
+            client: reqwest::Client::new(),
+            api_key: Some("SECRET-KEY".to_string()),
+            base,
+        };
+        let err = client
+            .works("cites:W1", None, 25, PAGE_MAX)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+        assert!(!err.to_string().contains("SECRET-KEY"), "{err}");
+    }
+
+    #[tokio::test]
     async fn cites_all_with_search_filters_server_side() {
         let (base, seen) = super::super::fixture_server(vec![
             RESOLVE_009,
