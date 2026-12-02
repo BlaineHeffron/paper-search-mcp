@@ -1,4 +1,6 @@
-use super::{normalize_date_string, PaperResult, PaperSource, SearchOptions, SourceError};
+use super::{
+    normalize_date_string, PaperResult, PaperSource, Relations, SearchOptions, SourceError,
+};
 use async_trait::async_trait;
 use serde::Deserialize;
 
@@ -27,6 +29,7 @@ struct InspireResponse {
 #[derive(Deserialize)]
 struct InspireHits {
     hits: Vec<InspireHit>,
+    total: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -170,15 +173,23 @@ impl PaperSource for InspireClient {
         Ok(Some(hit_to_paper(&hit)))
     }
 
-    async fn get_citations(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
+    /// One page of up to 1000 (INSPIRE's maximum page size).
+    async fn get_citations(
+        &self,
+        id: &str,
+        limit: u32,
+        _also_cites: &[String],
+        _search: Option<&str>,
+    ) -> Result<Relations, SourceError> {
         let recid = id.strip_prefix("inspire:").unwrap_or(id);
         let q = format!("refersto:recid:{}", recid);
+        let size = limit.min(1000).to_string();
         let resp: InspireResponse = self
             .client
             .get(BASE_URL)
             .query(&[
                 ("q", q.as_str()),
-                ("size", "25"),
+                ("size", size.as_str()),
                 (
                     "fields",
                     "titles,authors,abstracts,dois,arxiv_eprints,citation_count,urls,earliest_date",
@@ -188,10 +199,13 @@ impl PaperSource for InspireClient {
             .await?
             .json()
             .await?;
-        Ok(resp.hits.hits.iter().map(hit_to_paper).collect())
+        Ok(Relations {
+            total: resp.hits.total,
+            results: resp.hits.hits.iter().map(hit_to_paper).collect(),
+        })
     }
 
-    async fn get_references(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
+    async fn get_references(&self, id: &str, limit: u32) -> Result<Relations, SourceError> {
         let recid = id.strip_prefix("inspire:").unwrap_or(id);
         let url = format!("{}/{}/references", BASE_URL, recid);
         let resp: InspireResponse = self
@@ -205,6 +219,11 @@ impl PaperSource for InspireClient {
             .await?
             .json()
             .await?;
-        Ok(resp.hits.hits.iter().map(hit_to_paper).collect())
+        let mut results: Vec<_> = resp.hits.hits.iter().map(hit_to_paper).collect();
+        results.truncate(limit as usize);
+        Ok(Relations {
+            total: resp.hits.total,
+            results,
+        })
     }
 }

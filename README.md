@@ -11,7 +11,7 @@ catalog advertises a five-minute public cache lifetime to modern clients.
 - Federated paper search across arXiv, INSPIRE-HEP, Semantic Scholar, OpenAlex, Crossref, Europe PMC, DOAJ, NASA ADS, and Hexagon (AI-produced math/theoretical CS preprints), with viXra and aiXiv (AI-written papers, AI review only) available as opt-in sources. DataCite adds dataset search (Zenodo, Dryad, Figshare, institutional repositories) and is searched only when named in `sources`; its date sorts select by DOI registration date. Hexagon and aiXiv results carry their AI-provenance fields in a bracketed note appended to the abstract.
 - Source filtering, date filtering, and sort modes for relevance, newest first, oldest first, or hybrid ranking.
 - Paper metadata lookup by prefixed IDs such as `arxiv:`, `doi:`, `inspire:`, `s2:`, `ads:`, `pmid:`, `doaj:`, `datacite:`, `hexagon:`, `vixra:`, `aixiv:`, and `openalex:`.
-- Citation and reference lookup when the selected source supports it.
+- Citation and reference lookup with result limits, paging, and the source's total count, plus a query for works citing several papers at once.
 - Local indexing with Tantivy full-text search and LanceDB vector storage.
 - Open-access PDF discovery through Unpaywall when configured.
 - Browser-mediated institutional access links through a configured library proxy. Authentication and MFA remain in the user's browser; the server never accepts or stores university credentials.
@@ -105,13 +105,23 @@ paper-search
 : Searches enabled sources, deduplicates results, and applies ranking. Supports `query`, `sources`, `max_results`, `sort`, `date_from`, and `date_to`.
 
 `get_paper`
-: Retrieves metadata for a single paper. Pass a prefixed ID and optionally force a source.
+: Retrieves metadata for a single paper. Pass a prefixed ID and optionally force a source. When a `doi:` lookup has no abstract, the other enabled sources are asked for the same DOI and the first abstract found is returned, ending with `[abstract from <source>]`.
 
 `get_citations`
-: Returns papers that cite a given paper when supported by the queried source.
+: Returns papers that cite a given paper as `{"source", "total", "results"}`, taken from the first source that returns records (`errors` lists failed sources when none does). `total` is the source's count of the whole list (`null` when it reports none), so `results` shorter than `total` means the list was cut off. `limit` (default 25, max 10000) sets how many records to return. `also_cites` takes more paper IDs and returns only works citing `id` and all of them; `query` keeps citing works that match a text search. Both run server-side on OpenAlex, so they route there.
 
 `get_references`
-: Returns papers referenced by a given paper when supported by the queried source.
+: Returns papers referenced by a given paper, in the same shape and with the same `limit` as `get_citations`.
+
+Citation sources differ in how far `limit` reaches:
+
+| Source | Paging | `total` | `also_cites` / `query` |
+| --- | --- | --- | --- |
+| Semantic Scholar | pages of up to 1000 until `limit` | the paper's citation or reference count (extra request) | no |
+| OpenAlex | pages of up to 200 until `limit`; resolves `doi:` and `pmid:` IDs | upstream `meta.count` | yes |
+| INSPIRE-HEP (citations) | one request of up to 1000 | upstream hit total | no |
+| NASA ADS | one request of up to 2000 | upstream `numFound` | no |
+| Europe PMC (citations only) | one request of up to 100 | `null` | no |
 
 `index_paper`
 : Fetches a paper from an API source and stores it in the local index.

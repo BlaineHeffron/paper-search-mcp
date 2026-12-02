@@ -95,14 +95,6 @@ impl PaperSource for ArxivClient {
         let results = parse_atom_feed(&resp)?;
         Ok(results.into_iter().next())
     }
-
-    async fn get_citations(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![]) // arXiv doesn't provide citation data
-    }
-
-    async fn get_references(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![]) // arXiv doesn't provide reference data
-    }
 }
 
 fn arxiv_date_clause(date_from: Option<NaiveDate>, date_to: Option<NaiveDate>) -> Option<String> {

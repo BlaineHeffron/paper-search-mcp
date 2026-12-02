@@ -232,14 +232,6 @@ impl PaperSource for CrossRefClient {
         };
         Ok(Some(item_to_paper(&item)))
     }
-
-    async fn get_citations(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![]) // CrossRef doesn't easily provide citing papers
-    }
-
-    async fn get_references(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![]) // Would need a separate request
-    }
 }
 
 #[cfg(test)]

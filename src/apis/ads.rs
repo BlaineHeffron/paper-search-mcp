@@ -1,4 +1,6 @@
-use super::{normalize_date_string, PaperResult, PaperSource, SearchOptions, SourceError};
+use super::{
+    normalize_date_string, PaperResult, PaperSource, Relations, SearchOptions, SourceError,
+};
 use async_trait::async_trait;
 use serde::Deserialize;
 
@@ -28,6 +30,8 @@ struct AdsResponse {
 #[derive(Deserialize)]
 struct AdsBody {
     docs: Vec<AdsDoc>,
+    #[serde(rename = "numFound")]
+    num_found: Option<u64>,
 }
 #[derive(Deserialize)]
 struct AdsDoc {
@@ -119,9 +123,17 @@ impl PaperSource for AdsClient {
         Ok(resp.response.docs.first().map(doc_to_paper))
     }
 
-    async fn get_citations(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
+    /// One page of up to 2000 rows (ADS's maximum).
+    async fn get_citations(
+        &self,
+        id: &str,
+        limit: u32,
+        _also_cites: &[String],
+        _search: Option<&str>,
+    ) -> Result<Relations, SourceError> {
         let bibcode = id.strip_prefix("ads:").unwrap_or(id);
         let q = format!("citations(bibcode:{})", bibcode);
+        let rows = limit.min(2000).to_string();
         let resp: AdsResponse = self
             .client
             .get(&format!("{}/search/query", BASE_URL))
@@ -132,18 +144,19 @@ impl PaperSource for AdsClient {
                     "fl",
                     "bibcode,title,author,abstract,year,date,doi,citation_count",
                 ),
-                ("rows", "25"),
+                ("rows", rows.as_str()),
             ])
             .send()
             .await?
             .json()
             .await?;
-        Ok(resp.response.docs.iter().map(doc_to_paper).collect())
+        Ok(relations(resp))
     }
 
-    async fn get_references(&self, id: &str) -> Result<Vec<PaperResult>, SourceError> {
+    async fn get_references(&self, id: &str, limit: u32) -> Result<Relations, SourceError> {
         let bibcode = id.strip_prefix("ads:").unwrap_or(id);
         let q = format!("references(bibcode:{})", bibcode);
+        let rows = limit.min(2000).to_string();
         let resp: AdsResponse = self
             .client
             .get(&format!("{}/search/query", BASE_URL))
@@ -154,12 +167,19 @@ impl PaperSource for AdsClient {
                     "fl",
                     "bibcode,title,author,abstract,year,date,doi,citation_count",
                 ),
-                ("rows", "25"),
+                ("rows", rows.as_str()),
             ])
             .send()
             .await?
             .json()
             .await?;
-        Ok(resp.response.docs.iter().map(doc_to_paper).collect())
+        Ok(relations(resp))
+    }
+}
+
+fn relations(resp: AdsResponse) -> Relations {
+    Relations {
+        total: resp.response.num_found,
+        results: resp.response.docs.iter().map(doc_to_paper).collect(),
     }
 }

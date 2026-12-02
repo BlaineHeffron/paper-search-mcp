@@ -193,13 +193,6 @@ impl PaperSource for DataCiteClient {
         let resp: Response<Record> = resp.error_for_status()?.json().await?;
         Ok(Some(record_to_paper(resp.data)))
     }
-
-    async fn get_citations(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
-    async fn get_references(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
 }
 
 #[cfg(test)]

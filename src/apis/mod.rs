@@ -34,6 +34,13 @@ pub struct PaperResult {
     pub ranking_date: Option<String>,
 }
 
+/// Citation or reference records, plus the upstream's count of the whole list when it reports one.
+#[derive(Debug, Default, Serialize)]
+pub struct Relations {
+    pub total: Option<u64>,
+    pub results: Vec<PaperResult>,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchSort {
@@ -73,8 +80,20 @@ pub trait PaperSource: Send + Sync {
         options: &SearchOptions,
     ) -> Result<Vec<PaperResult>, SourceError>;
     async fn get_paper(&self, id: &str) -> Result<Option<PaperResult>, SourceError>;
-    async fn get_citations(&self, id: &str) -> Result<Vec<PaperResult>, SourceError>;
-    async fn get_references(&self, id: &str) -> Result<Vec<PaperResult>, SourceError>;
+    /// Up to `limit` works citing `id`. `also_cites` and `search` narrow them server-side;
+    /// only OpenAlex supports them, so callers route those requests there.
+    async fn get_citations(
+        &self,
+        _id: &str,
+        _limit: u32,
+        _also_cites: &[String],
+        _search: Option<&str>,
+    ) -> Result<Relations, SourceError> {
+        Ok(Relations::default())
+    }
+    async fn get_references(&self, _id: &str, _limit: u32) -> Result<Relations, SourceError> {
+        Ok(Relations::default())
+    }
 }
 
 pub fn normalize_date_string(value: &str) -> Option<String> {
@@ -121,4 +140,38 @@ pub fn normalize_date_parts(parts: &[u32]) -> Option<String> {
     let month = parts.get(1).copied().unwrap_or(1);
     let day = parts.get(2).copied().unwrap_or(1);
     NaiveDate::from_ymd_opt(year, month, day).map(|d| d.format("%Y-%m-%d").to_string())
+}
+
+/// Serves recorded responses on loopback: each request goes to the first route whose
+/// substring appears in its request line; unmatched requests get a 404. Returns the base
+/// URL and the request lines received.
+#[cfg(test)]
+pub(crate) async fn fixture_server(
+    routes: Vec<(&'static str, &'static str)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0; 16384];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let body = routes.iter().find(|(m, _)| line.contains(m)).map(|r| r.1);
+            log.lock().unwrap().push(line);
+            let (status, body) = body.map_or(("404 Not Found", "{}"), |b| ("200 OK", b));
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    (base, seen)
 }

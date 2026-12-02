@@ -141,13 +141,6 @@ impl PaperSource for DoajClient {
         let results = self.search(doaj_id, 1, &SearchOptions::default()).await?;
         Ok(results.into_iter().next())
     }
-
-    async fn get_citations(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
-    async fn get_references(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
 }
 
 fn urlencoded(s: &str) -> String {

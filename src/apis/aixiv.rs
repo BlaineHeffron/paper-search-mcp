@@ -149,13 +149,6 @@ impl PaperSource for AixivClient {
             .find(|s| s.aixiv_id == id)
             .map(submission_to_paper))
     }
-
-    async fn get_citations(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
-    async fn get_references(&self, _id: &str) -> Result<Vec<PaperResult>, SourceError> {
-        Ok(vec![])
-    }
 }
 
 #[cfg(test)]
