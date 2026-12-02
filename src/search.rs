@@ -28,7 +28,8 @@ pub async fn federated_search(
         .filter(|s| {
             source_filter
                 .map(|f| f.iter().any(|name| name.eq_ignore_ascii_case(s.name())))
-                .unwrap_or(true)
+                // Dataset records only on request
+                .unwrap_or(s.name() != "datacite")
         })
         .collect();
 
@@ -324,6 +325,15 @@ mod tests {
             published_at: published_at.map(|s| s.to_string()),
             ranking_date: None,
         }
+    }
+
+    #[tokio::test]
+    async fn test_datacite_is_skipped_unless_named() {
+        let sources: Vec<Arc<dyn PaperSource>> =
+            vec![Arc::new(crate::apis::datacite::DataCiteClient::new())];
+        // No active source, so this returns without touching the network.
+        let results = federated_search(&sources, "yeast", 5, None, &SearchOptions::default()).await;
+        assert!(results.is_empty());
     }
 
     #[test]

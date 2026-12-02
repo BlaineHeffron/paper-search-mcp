@@ -8,9 +8,9 @@ catalog advertises a five-minute public cache lifetime to modern clients.
 
 ## Features
 
-- Federated paper search across arXiv, INSPIRE-HEP, Semantic Scholar, OpenAlex, Crossref, Europe PMC, DOAJ, NASA ADS, and Hexagon (AI-produced math/theoretical CS preprints), with viXra and aiXiv (AI-written papers, AI review only) available as opt-in sources. Hexagon and aiXiv results carry their AI-provenance fields in a bracketed note appended to the abstract.
+- Federated paper search across arXiv, INSPIRE-HEP, Semantic Scholar, OpenAlex, Crossref, Europe PMC, DOAJ, NASA ADS, and Hexagon (AI-produced math/theoretical CS preprints), with viXra and aiXiv (AI-written papers, AI review only) available as opt-in sources. DataCite adds dataset search (Zenodo, Dryad, Figshare, institutional repositories) and is searched only when named in `sources`; its date sorts select by DOI registration date. Hexagon and aiXiv results carry their AI-provenance fields in a bracketed note appended to the abstract.
 - Source filtering, date filtering, and sort modes for relevance, newest first, oldest first, or hybrid ranking.
-- Paper metadata lookup by prefixed IDs such as `arxiv:`, `doi:`, `inspire:`, `s2:`, `ads:`, `pmid:`, `doaj:`, `hexagon:`, `vixra:`, `aixiv:`, and `openalex:`.
+- Paper metadata lookup by prefixed IDs such as `arxiv:`, `doi:`, `inspire:`, `s2:`, `ads:`, `pmid:`, `doaj:`, `datacite:`, `hexagon:`, `vixra:`, `aixiv:`, and `openalex:`.
 - Citation and reference lookup when the selected source supports it.
 - Local indexing with Tantivy full-text search and LanceDB vector storage.
 - Open-access PDF discovery through Unpaywall when configured.

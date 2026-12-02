@@ -159,6 +159,11 @@ impl Config {
             }
         }
 
+        // Last, so unforced ID lookups prefer the article sources
+        if should_enable("datacite") {
+            sources.push(Arc::new(apis::datacite::DataCiteClient::new()));
+        }
+
         sources
     }
 
@@ -305,6 +310,11 @@ impl Config {
                 name: "hexagon".into(),
                 enabled: true,
                 note: "No API key required".into(),
+            },
+            SourceStatus {
+                name: "datacite".into(),
+                enabled: true,
+                note: "No API key required; datasets, searched only when named in sources".into(),
             },
             SourceStatus {
                 name: "aixiv".into(),
