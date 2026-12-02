@@ -61,9 +61,19 @@ struct RelationParams {
     #[schemars(description = "Specific source to query")]
     source: Option<String>,
     #[schemars(
-        description = "Maximum records to return (default 25, max 10000); pages through the source where it supports paging"
+        description = "Records to return, 1 to 10000 (default 25); pages through the source"
     )]
     limit: Option<u32>,
+}
+
+/// get_citations/get_references output: the answering source and its total ahead of the records.
+#[derive(Default, serde::Serialize)]
+struct RelationOutput {
+    source: Option<String>,
+    #[serde(flatten)]
+    relations: apis::Relations,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -366,7 +376,8 @@ impl PaperSearchServer {
             }
             match src.get_paper(id).await {
                 Ok(Some(mut paper)) => {
-                    if let (None, Some(doi)) = (&paper.abstract_text, id.strip_prefix("doi:")) {
+                    let doi = id.strip_prefix("doi:").filter(|_| params.source.is_none());
+                    if let (None, Some(doi)) = (&paper.abstract_text, doi) {
                         paper.abstract_text =
                             abstract_for_doi(&self.sources, src.name(), doi).await;
                     }
@@ -848,36 +859,47 @@ impl PaperSearchServer {
         &self,
         p: &RelationParams,
         cites: Option<(&[String], Option<&str>)>,
-    ) -> serde_json::Value {
+    ) -> RelationOutput {
         let limit = p.limit.unwrap_or(25).clamp(1, 10_000);
-        let mut errors = Vec::new();
-        let mut empty = None;
+        let mut out = RelationOutput::default();
+        let mut queried = false;
         for src in self.sources.iter() {
             if let Some(target) = p.source.as_deref() {
                 if !src.name().eq_ignore_ascii_case(target) {
                     continue;
                 }
             }
+            queried = true;
             let result = match cites {
                 Some((also, search)) => src.get_citations(&p.id, limit, also, search).await,
                 None => src.get_references(&p.id, limit).await,
             };
             match result {
                 Ok(r) if !r.results.is_empty() => {
-                    return serde_json::json!({"source": src.name(), "total": r.total, "results": r.results})
+                    return RelationOutput {
+                        source: Some(src.name().to_string()),
+                        relations: r,
+                        errors: Vec::new(),
+                    }
                 }
-                Ok(r) if r.total.is_some() && empty.is_none() => {
-                    empty = Some((src.name(), r.total))
+                Ok(r) if r.total.is_some() && out.source.is_none() => {
+                    out.source = Some(src.name().to_string());
+                    out.relations = r;
                 }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!("Source {} failed: {}", src.name(), e);
-                    errors.push(format!("{}: {}", src.name(), e));
+                    out.errors.push(format!("{}: {}", src.name(), e));
                 }
             }
         }
-        let (source, total) = empty.unzip();
-        serde_json::json!({"source": source, "total": total.flatten(), "results": [], "errors": errors})
+        if !queried {
+            out.errors.push(format!(
+                "source {} is not enabled",
+                p.source.as_deref().unwrap_or("")
+            ));
+        }
+        out
     }
 }
 

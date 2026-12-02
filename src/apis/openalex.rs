@@ -1,6 +1,6 @@
 use super::{
-    normalize_date_string, PaperResult, PaperSource, Relations, SearchOptions, SearchSort,
-    SourceError,
+    normalize_date_string, page_through, PaperResult, PaperSource, Relations, SearchOptions,
+    SearchSort, SourceError,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -56,14 +56,11 @@ impl OpenAlexClient {
         limit: u32,
         page_max: u32,
     ) -> Result<Relations, SourceError> {
-        let per_page = limit.clamp(1, page_max);
-        let mut out = Relations::default();
-        let mut page = 1;
-        while out.results.len() < limit as usize {
+        page_through(limit, page_max, u32::MAX, |offset, n| {
             let mut req = self.client.get(format!("{}/works", self.base)).query(&[
                 ("filter", filter),
-                ("per_page", per_page.to_string().as_str()),
-                ("page", page.to_string().as_str()),
+                ("per_page", n.to_string().as_str()),
+                ("page", (offset / n + 1).to_string().as_str()),
                 (
                     "select",
                     "id,title,authorships,publication_year,doi,open_access,cited_by_count",
@@ -72,23 +69,14 @@ impl OpenAlexClient {
             if let Some(q) = search {
                 req = req.query(&[("search", q)]);
             }
-            let resp: OAResponse = self
-                .auth(req)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            out.total = resp.meta.map(|m| m.count);
-            let n = resp.results.len();
-            out.results.extend(resp.results.iter().map(oa_to_paper));
-            if n < per_page as usize {
-                break;
+            let req = self.auth(req);
+            async move {
+                let resp: OAResponse = req.send().await?.error_for_status()?.json().await?;
+                let papers = resp.results.iter().map(oa_to_paper).collect();
+                Ok((papers, resp.results.len(), resp.meta.map(|m| m.count)))
             }
-            page += 1;
-        }
-        out.results.truncate(limit as usize);
-        Ok(out)
+        })
+        .await
     }
 
     /// Append the OpenAlex Premium api_key query param when configured.

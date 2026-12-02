@@ -41,6 +41,36 @@ pub struct Relations {
     pub results: Vec<PaperResult>,
 }
 
+/// Fetches pages of `size` records until `limit` records, a short page, or `window` (the
+/// furthest offset + count the upstream serves). `fetch(offset, n)` returns the page's
+/// records, how many the upstream sent, and its total. A failed page fails the whole list.
+pub async fn page_through<F, Fut>(
+    limit: u32,
+    size: u32,
+    window: u32,
+    mut fetch: F,
+) -> Result<Relations, SourceError>
+where
+    F: FnMut(u32, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<PaperResult>, usize, Option<u64>), SourceError>>,
+{
+    let size = limit.clamp(1, size);
+    let mut out = Relations::default();
+    let mut offset = 0;
+    while out.results.len() < limit as usize && offset < window {
+        let n = size.min(window - offset);
+        let (page, sent, total) = fetch(offset, n).await?;
+        out.total = total.or(out.total);
+        out.results.extend(page);
+        if sent < n as usize {
+            break;
+        }
+        offset += n;
+    }
+    out.results.truncate(limit as usize);
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchSort {
@@ -174,4 +204,23 @@ pub(crate) async fn fixture_server(
         }
     });
     (base, seen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn paging_stays_inside_the_upstream_window() {
+        let mut calls = Vec::new();
+        let r = page_through(10_000, 1000, 9999, |offset, n| {
+            calls.push((offset, n));
+            async move { Ok((vec![], n as usize, Some(20_515))) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 10);
+        assert_eq!(calls.last(), Some(&(9000, 999)));
+        assert_eq!(r.total, Some(20_515));
+    }
 }

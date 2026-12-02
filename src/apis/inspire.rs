@@ -1,5 +1,6 @@
 use super::{
-    normalize_date_string, PaperResult, PaperSource, Relations, SearchOptions, SourceError,
+    normalize_date_string, page_through, PaperResult, PaperSource, Relations, SearchOptions,
+    SourceError,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -173,7 +174,6 @@ impl PaperSource for InspireClient {
         Ok(Some(hit_to_paper(&hit)))
     }
 
-    /// One page of up to 1000 (INSPIRE's maximum page size).
     async fn get_citations(
         &self,
         id: &str,
@@ -183,26 +183,29 @@ impl PaperSource for InspireClient {
     ) -> Result<Relations, SourceError> {
         let recid = id.strip_prefix("inspire:").unwrap_or(id);
         let q = format!("refersto:recid:{}", recid);
-        let size = limit.min(1000).to_string();
-        let resp: InspireResponse = self
-            .client
-            .get(BASE_URL)
-            .query(&[
-                ("q", q.as_str()),
-                ("size", size.as_str()),
+        // Pages of up to 1000, INSPIRE's maximum page size.
+        page_through(limit, 1000, u32::MAX, |offset, n| {
+            let req = self.client.get(BASE_URL).query(&[
+                ("q", q.clone()),
+                ("size", n.to_string()),
+                ("page", (offset / n + 1).to_string()),
                 (
                     "fields",
-                    "titles,authors,abstracts,dois,arxiv_eprints,citation_count,urls,earliest_date",
+                    "titles,authors,abstracts,dois,arxiv_eprints,citation_count,urls,earliest_date"
+                        .to_string(),
                 ),
-            ])
-            .send()
-            .await?
-            .json()
-            .await?;
-        Ok(Relations {
-            total: resp.hits.total,
-            results: resp.hits.hits.iter().map(hit_to_paper).collect(),
+            ]);
+            async move {
+                let resp: InspireResponse = req.send().await?.error_for_status()?.json().await?;
+                let hits = resp.hits.hits;
+                Ok((
+                    hits.iter().map(hit_to_paper).collect(),
+                    hits.len(),
+                    resp.hits.total,
+                ))
+            }
         })
+        .await
     }
 
     async fn get_references(&self, id: &str, limit: u32) -> Result<Relations, SourceError> {
