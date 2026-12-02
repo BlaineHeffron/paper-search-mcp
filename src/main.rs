@@ -1012,6 +1012,9 @@ fn institutional_target_url(doi: Option<String>, url: Option<String>) -> Result<
     }
 }
 
+/// Sources whose get_paper resolves a `doi:` ID and can return an abstract.
+const DOI_ABSTRACT_SOURCES: [&str; 4] = ["doaj", "europepmc", "semantic_scholar", "datacite"];
+
 /// An abstract another source holds for `doi`, labelled with that source. Only a record
 /// carrying the same DOI counts.
 async fn abstract_for_doi(
@@ -1020,7 +1023,10 @@ async fn abstract_for_doi(
     doi: &str,
 ) -> Option<String> {
     let id = format!("doi:{doi}");
-    for src in sources.iter().filter(|s| s.name() != found_by) {
+    for src in sources
+        .iter()
+        .filter(|s| s.name() != found_by && DOI_ABSTRACT_SOURCES.contains(&s.name()))
+    {
         match src.get_paper(&id).await {
             Ok(Some(p))
                 if p.doi
@@ -1108,7 +1114,7 @@ mod tests {
         let sources: Vec<Arc<dyn PaperSource>> = vec![
             Arc::new(Fixed("crossref", Some(doi), Some("ignored: found_by"))),
             Arc::new(Fixed("doaj", Some("10.1/other"), Some("wrong paper"))),
-            Arc::new(Fixed("arxiv", None, Some("no DOI"))),
+            Arc::new(Fixed("arxiv", Some(doi), Some("not asked: no DOI lookup"))),
             Arc::new(Fixed("openalex", Some(doi), None)),
             Arc::new(Fixed(
                 "europepmc",

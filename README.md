@@ -105,7 +105,7 @@ paper-search
 : Searches enabled sources, deduplicates results, and applies ranking. Supports `query`, `sources`, `max_results`, `sort`, `date_from`, and `date_to`.
 
 `get_paper`
-: Retrieves metadata for a single paper. Pass a prefixed ID and optionally force a source. When a `doi:` lookup without a forced `source` has no abstract, the other enabled sources are asked for the same DOI and the first abstract found is returned, ending with `[abstract from <source>]`.
+: Retrieves metadata for a single paper. Pass a prefixed ID and optionally force a source. When a `doi:` lookup without a forced `source` has no abstract, the enabled sources that look papers up by DOI (DOAJ, Europe PMC, Semantic Scholar, DataCite) are asked for the same DOI and the first abstract found is returned, ending with `[abstract from <source>]`.
 
 `get_citations`
 : Returns papers that cite a given paper as `{"source", "total", "results"}`, taken from the first source that returns records (`errors` lists failed sources, or a forced source that is not enabled, when none does). `total` is the source's count of the whole list (`null` when it reports none), so `results` shorter than `total` means the list was cut off. `limit` (1 to 10000, default 25) sets how many records to return; sources page until they reach it or the list ends, and a page that fails makes that source fail rather than return a short list. `also_cites` takes more paper IDs and returns only works citing `id` and all of them; `query` keeps citing works that match a text search. Both run server-side on OpenAlex, so they route there.
