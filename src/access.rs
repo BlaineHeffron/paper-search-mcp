@@ -86,15 +86,21 @@ impl InstitutionalAccess {
             return Err(InstitutionalAccessError::UnsafeRemoteUrl);
         }
 
-        let mut access_url = self.proxy_login_url.clone();
-        access_url
-            .query_pairs_mut()
-            .append_pair(&self.target_parameter, target.as_str());
+        // EZproxy expects the target last and unencoded; IU's proxy drops an encoded one.
+        let separator = if self.proxy_login_url.query().is_some() {
+            '&'
+        } else {
+            '?'
+        };
+        let access_url = format!(
+            "{}{separator}{}={}",
+            self.proxy_login_url, self.target_parameter, target
+        );
 
         Ok(InstitutionalAccessLink {
             institution: self.institution.clone(),
             target_url: target.into(),
-            access_url: access_url.into(),
+            access_url,
             access_type: "institutional_browser_handoff",
             interactive_authentication_required: true,
             note: "Open access_url in a browser and complete the institution's login or MFA flow. The paper-search server does not receive or store credentials.",
@@ -113,7 +119,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_ezproxy_access_link_with_encoded_target() {
+    fn builds_ezproxy_access_link_with_raw_target_last() {
         let access = InstitutionalAccess::new(
             "Example University".to_string(),
             "https://proxy.example.edu/login".to_string(),
@@ -127,16 +133,9 @@ mod tests {
 
         assert_eq!(link.institution, "Example University");
         assert_eq!(link.target_url, "https://doi.org/10.1234/example?part=1");
-        assert!(link
-            .access_url
-            .starts_with("https://proxy.example.edu/login?"));
-        let parsed = Url::parse(&link.access_url).unwrap();
         assert_eq!(
-            parsed
-                .query_pairs()
-                .find(|(key, _)| key == "url")
-                .map(|(_, value)| value.into_owned()),
-            Some("https://doi.org/10.1234/example?part=1".to_string())
+            link.access_url,
+            "https://proxy.example.edu/login?url=https://doi.org/10.1234/example?part=1"
         );
         assert!(link.interactive_authentication_required);
     }
