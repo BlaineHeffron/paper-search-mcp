@@ -86,11 +86,11 @@ fn rejects_invalid_proxy_configuration() {
     }
 }
 
-/// The target must survive as an exactly-encoded query parameter. If encoding
-/// is lossy or the target escapes into the proxy URL's own structure, the user
-/// lands somewhere other than the paper they asked for.
+/// EZproxy reads everything after `url=` as the target, so the target goes
+/// last and unencoded (IU's proxy drops a percent-encoded one). The proxy host
+/// must still be the URL's authority.
 #[test]
-fn target_is_encoded_not_interpolated() {
+fn target_is_appended_raw_and_last() {
     let access = access();
     // Characters that would break out of a naively-interpolated query string.
     let hostile_target = "https://publisher.example/article?a=1&b=2#frag";
@@ -102,20 +102,10 @@ fn target_is_encoded_not_interpolated() {
     assert_eq!(parsed.host_str(), Some("proxy.example.edu"));
     assert_eq!(parsed.scheme(), "https");
 
-    let round_tripped = parsed
-        .query_pairs()
-        .find(|(key, _)| key == "url")
-        .map(|(_, value)| value.into_owned())
-        .expect("url parameter is present");
     assert_eq!(
-        round_tripped, hostile_target,
-        "target must round-trip exactly through query encoding"
+        link.access_url,
+        format!("https://proxy.example.edu/login?url={hostile_target}")
     );
-
-    // The `&b=2` in the target must not have become a sibling parameter of the
-    // proxy URL — exactly one parameter, and no stray `b`.
-    assert_eq!(parsed.query_pairs().count(), 1);
-    assert!(parsed.query_pairs().all(|(key, _)| key == "url"));
 }
 
 /// A target cannot redirect the handoff to a different proxy host. The proxy
