@@ -14,27 +14,43 @@ struct AggregatedPaper {
     ranking_date: Option<NaiveDate>,
 }
 
+/// Sources whose failures are returned to the caller, not only logged.
+pub const REPORTED: [&str; 2] = ["openaire", "elicit"];
+
+/// What to tell a caller that names a reported source which is not running.
+pub fn disabled(name: &str, sources: &[Arc<dyn PaperSource>]) -> Option<String> {
+    let name = name.to_lowercase();
+    (REPORTED.contains(&name.as_str()) && !sources.iter().any(|s| s.name() == name))
+        .then(|| format!("{name}: disabled or missing its API key, see list_sources"))
+}
+
 /// Perform federated search across multiple sources in parallel,
-/// deduplicate by DOI and title similarity, and rank.
+/// deduplicate by DOI and title similarity, and rank. Also returns the failures of
+/// reported sources, so that "unavailable" is not mistaken for "no matches".
 pub async fn federated_search(
     sources: &[Arc<dyn PaperSource>],
     query: &str,
     max_results: u32,
     source_filter: Option<&[String]>,
     options: &SearchOptions,
-) -> Vec<PaperResult> {
+) -> (Vec<PaperResult>, Vec<String>) {
+    let mut failures: Vec<String> = source_filter
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| disabled(name, sources))
+        .collect();
     let active_sources: Vec<_> = sources
         .iter()
         .filter(|s| {
             source_filter
                 .map(|f| f.iter().any(|name| name.eq_ignore_ascii_case(s.name())))
-                // Dataset records only on request
-                .unwrap_or(s.name() != "datacite")
+                // Dataset records and Elicit's paid plan only on request
+                .unwrap_or(!matches!(s.name(), "datacite" | "elicit"))
         })
         .collect();
 
     if active_sources.is_empty() {
-        return Vec::new();
+        return (Vec::new(), failures);
     }
 
     let per_source = (max_results * 3 / active_sources.len() as u32).max(10);
@@ -49,15 +65,21 @@ pub async fn federated_search(
         .collect();
 
     let mut all_results = Vec::new();
-    for handle in futures {
+    for (handle, source) in futures.into_iter().zip(&active_sources) {
         match handle.await {
             Ok(Ok(results)) => all_results.push(results),
-            Ok(Err(e)) => tracing::warn!("Source search failed: {}", e),
+            Ok(Err(e)) => {
+                tracing::warn!("Source search failed: {}", e);
+                if REPORTED.contains(&source.name()) {
+                    failures.push(format!("{}: {e}", source.name()));
+                }
+            }
             Err(e) => tracing::warn!("Source task panicked: {}", e),
         }
     }
 
-    deduplicate_and_rank(all_results, max_results as usize, options)
+    let papers = deduplicate_and_rank(all_results, max_results as usize, options);
+    (papers, failures)
 }
 
 fn deduplicate_and_rank(
@@ -330,12 +352,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_datacite_is_skipped_unless_named() {
-        let sources: Vec<Arc<dyn PaperSource>> =
-            vec![Arc::new(crate::apis::datacite::DataCiteClient::new())];
+    async fn test_datacite_and_elicit_are_skipped_unless_named() {
+        let sources: Vec<Arc<dyn PaperSource>> = vec![
+            Arc::new(crate::apis::datacite::DataCiteClient::new()),
+            Arc::new(crate::apis::elicit::ElicitClient::new("k".into())),
+        ];
         // No active source, so this returns without touching the network.
-        let results = federated_search(&sources, "yeast", 5, None, &SearchOptions::default()).await;
-        assert!(results.is_empty());
+        let (results, failures) =
+            federated_search(&sources, "yeast", 5, None, &SearchOptions::default()).await;
+        assert!(results.is_empty() && failures.is_empty());
     }
 
     #[test]

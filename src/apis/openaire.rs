@@ -14,14 +14,10 @@ impl OpenAireClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<Vec<PaperResult>, SourceError> {
-        let body: Value = request
+        let request = request
             .query(&[("type", "publication")])
-            .timeout(std::time::Duration::from_secs(25))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .timeout(std::time::Duration::from_secs(25));
+        let body = super::discovery_json(request, None).await?;
         let results = body["results"]
             .as_array()
             .ok_or_else(|| SourceError::Parse("Missing OpenAIRE results".into()))?;
@@ -46,11 +42,7 @@ fn publication(record: &Value) -> Result<PaperResult, SourceError> {
         .into_iter()
         .flatten()
         .filter(|p| p["scheme"] == "doi")
-        .filter_map(|p| {
-            p["value"]
-                .as_str()
-                .filter(|s| s.starts_with("10.") && s.contains('/'))
-        });
+        .filter_map(|p| p["value"].as_str().filter(|s| super::is_doi(s)));
     let doi = dois
         .next()
         .filter(|_| dois.next().is_none())
@@ -152,5 +144,9 @@ mod tests {
             .push(json!({"scheme":"doi","value":"10.1234/v2"}));
         assert!(publication(&r).unwrap().doi.is_none());
         assert!(publication(&json!({"mainTitle":"Missing ID"})).is_err());
+        for bad in ["10.bad/", "10.bad/x", "10.1234/", "10.1234/with spaces"] {
+            r["pids"] = json!([{"scheme":"doi","value":bad}]);
+            assert!(publication(&r).unwrap().doi.is_none(), "{bad}");
+        }
     }
 }

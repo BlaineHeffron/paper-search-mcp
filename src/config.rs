@@ -18,6 +18,10 @@ pub struct Config {
     pub openscholar_port: Option<std::num::NonZeroU16>,
     pub semantic_scholar_api_key: Option<String>,
     pub ads_api_key: Option<String>,
+    pub bohr_access_key: Option<String>,
+    pub elicit_api_key: Option<String>,
+    pub scite_api_key: Option<String>,
+    pub edison_api_key: Option<String>,
     pub openalex_email: Option<String>,
     pub openalex_api_key: Option<String>,
     pub unpaywall_email: Option<String>,
@@ -90,6 +94,10 @@ impl Config {
             openscholar_port: env_opt("PAPER_SEARCH_OPENSCHOLAR_PORT").and_then(|s| s.parse().ok()),
             semantic_scholar_api_key,
             ads_api_key,
+            bohr_access_key: env_opt("BOHR_ACCESS_KEY"),
+            elicit_api_key: env_opt("ELICIT_API_KEY"),
+            scite_api_key: env_opt("SCITE_API_KEY"),
+            edison_api_key: env_opt("EDISON_API_KEY"),
             openalex_email,
             openalex_api_key,
             unpaywall_email,
@@ -161,6 +169,12 @@ impl Config {
                 sources.push(Arc::new(apis::ads::AdsClient::new(key.clone())));
             } else {
                 tracing::warn!("NASA ADS disabled: ADS_API_KEY not set");
+            }
+        }
+
+        if should_enable("elicit") {
+            if let Some(ref key) = self.elicit_api_key {
+                sources.push(Arc::new(apis::elicit::ElicitClient::new(key.clone())));
             }
         }
 
@@ -367,6 +381,47 @@ impl Config {
             },
         ];
 
+        for (name, needs, keyed, use_with) in [
+            (
+                "elicit",
+                "ELICIT_API_KEY",
+                self.elicit_api_key.is_some(),
+                "search_papers, only when named in sources",
+            ),
+            (
+                "lkm",
+                "BOHR_ACCESS_KEY",
+                self.bohr_access_key.is_some(),
+                "discover, calls may be charged",
+            ),
+            (
+                "edison",
+                "EDISON_API_KEY",
+                self.edison_api_key.is_some(),
+                "discover, jobs use credits, no Kosmos API",
+            ),
+            (
+                "scite",
+                "SCITE_API_KEY for citations",
+                self.scite_api_key.is_some(),
+                "discover",
+            ),
+            ("orkg", "no key", true, "discover"),
+        ] {
+            let listed = self.should_enable_source(name);
+            statuses.push(SourceStatus {
+                name: name.into(),
+                enabled: listed && (keyed || name == "scite"),
+                note: if !listed {
+                    "Disabled by default; opt in with PAPER_SEARCH_SOURCES".into()
+                } else if keyed {
+                    format!("Configured, not verified. Use {use_with}")
+                } else {
+                    format!("Needs {needs}. Use {use_with}")
+                },
+            });
+        }
+
         // Apply filter
         if !self.enabled_source_names.is_empty() {
             for s in &mut statuses {
@@ -381,9 +436,21 @@ impl Config {
         statuses
     }
 
+    pub fn discovery_key(&self, provider: &str) -> Option<&str> {
+        match provider {
+            "lkm" => self.bohr_access_key.as_deref(),
+            "scite" => self.scite_api_key.as_deref(),
+            "edison" => self.edison_api_key.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn should_enable_source(&self, name: &str) -> bool {
         if self.enabled_source_names.is_empty() {
-            return !matches!(name, "vixra" | "aixiv" | "openaire");
+            return !matches!(
+                name,
+                "vixra" | "aixiv" | "openaire" | "elicit" | "lkm" | "orkg" | "scite" | "edison"
+            );
         }
 
         self.enabled_source_names.contains(&name.to_lowercase())
@@ -425,6 +492,10 @@ mod tests {
             semantic_scholar_api_key: None,
             openscholar_port: None,
             ads_api_key: None,
+            bohr_access_key: None,
+            elicit_api_key: None,
+            scite_api_key: None,
+            edison_api_key: None,
             openalex_email: None,
             openalex_api_key: None,
             unpaywall_email: None,

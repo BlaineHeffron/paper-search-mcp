@@ -86,10 +86,8 @@ impl SemanticScholarClient {
         query: &str,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>, SourceError> {
-        let request = self
-            .client
+        let request = super::discovery_client()?
             .get(format!("{}/snippet/search", self.base))
-            .timeout(std::time::Duration::from_secs(30))
             .query(&[
                 ("query", query),
                 ("limit", &limit.to_string()),
@@ -98,13 +96,7 @@ impl SemanticScholarClient {
                     "snippet.text,snippet.snippetKind,snippet.section,snippet.snippetOffset",
                 ),
             ]);
-        let body: serde_json::Value = self
-            .add_auth(request)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let body = super::discovery_json(self.add_auth(request), self.api_key.as_deref()).await?;
         let hits = body["data"]
             .as_array()
             .ok_or_else(|| SourceError::Parse("Missing Semantic Scholar snippets".into()))?;
@@ -277,11 +269,12 @@ mod tests {
         let (base, _) = super::super::fixture_server(vec![
             ("/snippet/search?query=a+b&limit=1", r#"{"data":[{"paper":{"corpusId":"42"},"snippet":{"text":"hello","snippetOffset":{"start":2,"end":7}}}]}"#),
             ("query=missing", r#"{"data":[{"snippet":{"text":"unattributed"}}]}"#),
-            ("query=empty", r#"{"data":[]}"#)
+            ("query=empty", r#"{"data":[]}"#),
+            ("query=moved", "HTTP/1.1 302 Found\r\nlocation: /snippet/search?query=empty\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
         ]).await;
         let client = SemanticScholarClient {
             base,
-            ..SemanticScholarClient::new(None)
+            ..SemanticScholarClient::new(Some("k".into()))
         };
         let hits = client.passages("a b", 1).await.unwrap();
         assert_eq!(hits[0]["paper"]["corpusId"], "42");
@@ -290,6 +283,8 @@ mod tests {
         assert!(client.passages("missing", 1).await.is_err());
         assert!(client.passages("empty", 1).await.unwrap().is_empty());
         assert!(client.passages("unknown", 1).await.is_err());
+        let moved = client.passages("moved", 1).await.unwrap_err().to_string();
+        assert!(moved.contains("redirect not followed"), "{moved}");
     }
 
     #[tokio::test]

@@ -6,23 +6,14 @@ use std::time::Duration;
 pub async fn openscholar(port: u16, query: &str, limit: usize) -> Result<Vec<Value>, SourceError> {
     // The operator owns this local peS2o server. Never forward a query through
     // an environment proxy or a redirect, or let a tool argument select a URL.
-    let response = reqwest::Client::builder()
+    let request = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?
         .post(format!("http://127.0.0.1:{port}/search"))
-        .json(&json!({"domains":"pes2o", "query":query, "n_docs":limit}))
-        .send()
-        .await?
-        .error_for_status()?;
-    if !response.status().is_success() {
-        return Err(SourceError::Api(format!(
-            "OpenScholar returned {}",
-            response.status()
-        )));
-    }
-    let body: Value = response.json().await?;
+        .json(&json!({"domains":"pes2o", "query":query, "n_docs":limit}));
+    let body = super::discovery_json(request, None).await?;
     if body["query"] != query {
         return Err(SourceError::Parse("OpenScholar query mismatch".into()));
     }

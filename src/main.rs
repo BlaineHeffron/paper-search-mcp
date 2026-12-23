@@ -36,6 +36,21 @@ struct PassageParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct DiscoverParams {
+    operation: apis::discovery::Operation,
+    #[schemars(description = "Query, DOI or ID, as the operation says")]
+    input: String,
+    #[schemars(description = "1 to 100 (default 10)")]
+    limit: Option<u32>,
+    #[schemars(description = "Pass next_offset from the previous page")]
+    offset: Option<u32>,
+    #[schemars(
+        description = "Must be true for LKM and for starting Edison jobs. Set it only after the user has accepted the cost"
+    )]
+    confirm_charge: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SearchPapersParams {
     #[schemars(description = "Search query string")]
     query: String,
@@ -316,6 +331,43 @@ impl PaperSearchServer {
         json_result(&serde_json::json!({"source":source,"results":hits}))
     }
 
+    #[tool(
+        description = "Claims, reasoning graphs, structured comparisons, citation stance and literature synthesis from one opt-in provider: Bohrium LKM, ORKG, scite or Edison. Results are leads, labelled by evidence type. No fallback or indexing."
+    )]
+    async fn discover(
+        &self,
+        Parameters(params): Parameters<DiscoverParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let op = params.operation;
+        let provider = op.provider();
+        let invalid = |message: String| Err(McpError::invalid_params(message, None));
+        let (limit, offset) = (params.limit.unwrap_or(10), params.offset.unwrap_or(0));
+        let input = params.input.trim();
+        if input.is_empty() || !(1..=100).contains(&limit) || offset > 1_000_000 {
+            return invalid(
+                "Provide a nonempty input, limit 1 to 100, offset up to 1000000".into(),
+            );
+        }
+        if !self.config.should_enable_source(provider) {
+            return invalid(format!(
+                "{provider} is disabled, add it to PAPER_SEARCH_SOURCES"
+            ));
+        }
+        if op.may_charge() && params.confirm_charge != Some(true) {
+            return invalid(format!(
+                "{provider} may charge for this call, nothing was sent. Ask the user, then set confirm_charge"
+            ));
+        }
+        let key = self.config.discovery_key(provider);
+        let found = apis::discovery::run(op, key, input, limit, offset)
+            .await
+            .map_err(|e| McpError::internal_error(format!("{provider}: {e}"), None))?;
+        // Not pretty-printed, graphs and tables are large.
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            found.to_string(),
+        )]))
+    }
+
     #[tool(description = "List available paper sources and their status")]
     async fn list_sources(&self) -> Result<CallToolResult, McpError> {
         let statuses = self.config.source_status();
@@ -392,7 +444,7 @@ impl PaperSearchServer {
             date_from,
             date_to,
         };
-        let results = search::federated_search(
+        let (results, failures) = search::federated_search(
             &self.sources,
             &params.query,
             max,
@@ -401,9 +453,15 @@ impl PaperSearchServer {
         )
         .await;
 
-        let json = serde_json::to_string_pretty(&results)
-            .map_err(|e| McpError::internal_error(format!("{}", e), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+        if results.is_empty() && !failures.is_empty() {
+            return Err(McpError::internal_error(failures.join("; "), None));
+        }
+        let mut found = json_result(&results)?;
+        if !failures.is_empty() {
+            let note = format!("Unavailable: {}", failures.join("; "));
+            found.content.push(ContentBlock::text(note));
+        }
+        Ok(found)
     }
 
     #[tool(
@@ -429,6 +487,7 @@ impl PaperSearchServer {
             }
         }
 
+        let mut failure = target_source.and_then(|t| search::disabled(t, &self.sources));
         for src in self.sources.iter() {
             if let Some(target) = target_source {
                 if !src.name().eq_ignore_ascii_case(target) {
@@ -449,9 +508,15 @@ impl PaperSearchServer {
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!("Source {} failed for get_paper: {}", src.name(), e);
+                    if target_source.is_some() && search::REPORTED.contains(&src.name()) {
+                        failure = Some(format!("{}: {e}", src.name()));
+                    }
                     continue;
                 }
             }
+        }
+        if let Some(failure) = failure {
+            return Err(McpError::internal_error(failure, None));
         }
 
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
@@ -572,6 +637,10 @@ impl PaperSearchServer {
         Parameters(params): Parameters<IndexPaperParams>,
     ) -> Result<CallToolResult, McpError> {
         let mut paper = None;
+        let mut failure = params
+            .source
+            .as_deref()
+            .and_then(|t| search::disabled(t, &self.sources));
         for src in self.sources.iter() {
             if let Some(ref target) = params.source {
                 if !src.name().eq_ignore_ascii_case(target) {
@@ -586,13 +655,17 @@ impl PaperSearchServer {
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!("Source {} failed: {}", src.name(), e);
+                    if params.source.is_some() && search::REPORTED.contains(&src.name()) {
+                        failure = Some(format!("{}: {e}", src.name()));
+                    }
                     continue;
                 }
             }
         }
 
         let paper = paper.ok_or_else(|| {
-            McpError::invalid_params(format!("Paper not found: {}", params.id), None)
+            let why = failure.unwrap_or_else(|| format!("Paper not found: {}", params.id));
+            McpError::invalid_params(why, None)
         })?;
 
         let mut idx = self.local_index.lock().await;
@@ -614,7 +687,7 @@ impl PaperSearchServer {
         let max = params.max_results.unwrap_or(10).min(50);
         let source_filter = params.source.map(|s| vec![s]);
 
-        let papers = search::federated_search(
+        let (papers, failures) = search::federated_search(
             &self.sources,
             &params.query,
             max,
@@ -622,6 +695,9 @@ impl PaperSearchServer {
             &SearchOptions::default(),
         )
         .await;
+        if papers.is_empty() && !failures.is_empty() {
+            return Err(McpError::internal_error(failures.join("; "), None));
+        }
 
         let mut idx = self.local_index.lock().await;
         let mut indexed = 0;
@@ -990,7 +1066,7 @@ impl ServerHandler for PaperSearchServer {
             .with_instructions(
                 "Search, index, and retrieve scientific papers across open journals. \
                  Supports arXiv, INSPIRE-HEP, Semantic Scholar, OpenAlex and CrossRef. \
-                 Passage search supports Semantic Scholar and local OpenScholar. Paper sources also include NASA ADS, Europe PMC, DOAJ, Hexagon, DataCite (datasets, only when named in sources), and opt-in OpenAIRE, viXra and aiXiv. Local hybrid search with \
+                 Passage search supports Semantic Scholar and local OpenScholar. Paper sources also include NASA ADS, Europe PMC, DOAJ, Hexagon, DataCite (datasets, only when named in sources), and opt-in OpenAIRE, Elicit, viXra and aiXiv. The discover tool covers opt-in LKM claims, ORKG comparisons, scite citation stance and Edison synthesis. Local hybrid search with \
                  BM25 + SPECTER2 embeddings. Can create browser-mediated institutional \
                  access URLs when a library proxy is configured; credentials never pass \
                  through the MCP server.",
@@ -1032,6 +1108,8 @@ fn source_from_prefixed_id(id: &str) -> Option<&'static str> {
         Some("doaj")
     } else if id.starts_with("openaire:") {
         Some("openaire")
+    } else if id.starts_with("elicit:") {
+        Some("elicit")
     } else if id.starts_with("datacite:") {
         Some("datacite")
     } else if id.starts_with("vixra:") {

@@ -3,7 +3,9 @@ pub mod aixiv;
 pub mod arxiv;
 pub mod crossref;
 pub mod datacite;
+pub mod discovery;
 pub mod doaj;
+pub mod elicit;
 pub mod europepmc;
 pub mod hexagon;
 pub mod inspire;
@@ -181,9 +183,79 @@ pub fn normalize_date_parts(parts: &[u32]) -> Option<String> {
     NaiveDate::from_ymd_opt(year, month, day).map(|d| d.format("%Y-%m-%d").to_string())
 }
 
+/// A DOI with a numeric registrant and a suffix without whitespace.
+pub fn is_doi(s: &str) -> bool {
+    s.strip_prefix("10.")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(registrant, suffix)| {
+            registrant.split('.').next().is_some_and(|r| r.len() >= 4)
+                && registrant
+                    .split('.')
+                    .all(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+                && !suffix.is_empty()
+                && !suffix.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+}
+
+/// Follows no redirect: a key in a custom header or a body would go to the new host.
+pub fn discovery_client() -> Result<reqwest::Client, SourceError> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?)
+}
+
+/// The JSON of a successful response, or an error that names the cause. Error bodies are
+/// not quoted, and `secret` is removed from a body that echoes it.
+pub async fn discovery_json(
+    request: reqwest::RequestBuilder,
+    secret: Option<&str>,
+) -> Result<serde_json::Value, SourceError> {
+    let failed = |e: reqwest::Error| {
+        if e.is_timeout() {
+            SourceError::Api("timed out, no result".into())
+        } else {
+            e.into()
+        }
+    };
+    let response = request.send().await.map_err(failed)?;
+    let status = response.status();
+    if !status.is_success() {
+        let why = match status.as_u16() {
+            300..=399 => "redirect not followed",
+            401 => "credential missing or rejected",
+            402 => "quota or credits exhausted",
+            403 => "plan or key scope does not allow this",
+            404 => "no record for this request",
+            429 => "rate limited",
+            _ => "request failed",
+        };
+        let wait = ["retry-after", "ratelimit-reset"]
+            .iter()
+            .filter(|_| status.as_u16() == 429)
+            .find_map(|h| {
+                response
+                    .headers()
+                    .get(*h)?
+                    .to_str()
+                    .ok()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|s| format!(", retry after {s} s"))
+            .unwrap_or_default();
+        return Err(SourceError::Api(format!("{status}: {why}{wait}")));
+    }
+    let mut text = response.text().await.map_err(failed)?;
+    if let Some(secret) = secret {
+        text = text.replace(secret, "[redacted]");
+    }
+    serde_json::from_str(&text).map_err(|_| SourceError::Parse("response is not JSON".into()))
+}
+
 /// Serves recorded responses on loopback: each request goes to the first route whose
-/// substring appears in its request line; unmatched requests get a 404. Returns the base
-/// URL and the request lines received.
+/// substring appears in the request; unmatched requests get a 404. A body starting with
+/// "HTTP/" is sent as the whole response. Returns the base URL and the requests received.
 #[cfg(test)]
 pub(crate) async fn fixture_server(
     routes: Vec<(&'static str, &'static str)>,
@@ -197,13 +269,16 @@ pub(crate) async fn fixture_server(
         while let Ok((mut sock, _)) = listener.accept().await {
             let mut buf = vec![0; 16384];
             let n = sock.read(&mut buf).await.unwrap_or(0);
-            let line = String::from_utf8_lossy(&buf[..n])
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let body = routes.iter().find(|(m, _)| line.contains(m)).map(|r| r.1);
-            log.lock().unwrap().push(line);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = routes
+                .iter()
+                .find(|(m, _)| request.contains(m))
+                .map(|r| r.1);
+            log.lock().unwrap().push(request);
+            if let Some(raw) = body.filter(|b| b.starts_with("HTTP/")) {
+                let _ = sock.write_all(raw.as_bytes()).await;
+                continue;
+            }
             let (status, body) = body.map_or(("404 Not Found", "{}"), |b| ("200 OK", b));
             let resp = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -218,6 +293,80 @@ pub(crate) async fn fixture_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doi_shape() {
+        for good in [
+            "10.1038/nature12373",
+            "10.1000.10/a(b)<c>;2-#",
+            "10.12345/é",
+        ] {
+            assert!(is_doi(good), "{good}");
+        }
+        for bad in [
+            "",
+            "10.1/x",
+            "10.bad/x",
+            "10.1234/",
+            "10.1234/a b",
+            "doi:10.1234/a",
+        ] {
+            assert!(!is_doi(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_errors_name_the_cause_and_hide_the_body() {
+        let (base, seen) = fixture_server(vec![
+            ("/401", "HTTP/1.1 401 Unauthorized\r\ncontent-length: 7\r\nconnection: close\r\n\r\nsk-test"),
+            ("/402", "HTTP/1.1 402 Payment Required\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            ("/403", "HTTP/1.1 403 Forbidden\r\nratelimit-reset: 9\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            ("/429", "HTTP/1.1 429 Too Many Requests\r\nretry-after: 300\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            ("/302", "HTTP/1.1 302 Found\r\nlocation: /echo\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            ("/html", "HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nsk-test"),
+            ("/echo", r#"{"you sent":"sk-test"}"#),
+        ])
+        .await;
+        let http = discovery_client().unwrap();
+        let get = |path: &str| {
+            let request = http
+                .get(format!("{base}{path}"))
+                .header("x-api-key", "sk-test");
+            discovery_json(request, Some("sk-test"))
+        };
+        for (path, expected) in [
+            ("/401", "credential missing or rejected"),
+            ("/402", "quota or credits exhausted"),
+            ("/403", "plan or key scope"),
+            ("/404", "no record"),
+            ("/429", "rate limited, retry after 300 s"),
+            ("/302", "redirect not followed"),
+            ("/html", "not JSON"),
+        ] {
+            let error = get(path).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("sk-test"), "{error}");
+            assert_eq!(error.contains("retry after"), path == "/429", "{error}");
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            7,
+            "the redirect was not followed"
+        );
+        assert_eq!(get("/echo").await.unwrap()["you sent"], "[redacted]");
+    }
+
+    #[tokio::test]
+    async fn discovery_timeout_is_reported() {
+        // Accepts the connection in the backlog and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = discovery_client()
+            .unwrap()
+            .get(format!("http://{}", listener.local_addr().unwrap()))
+            .timeout(std::time::Duration::from_millis(50));
+        let error = discovery_json(request, None).await.unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+    }
 
     #[tokio::test]
     async fn paging_stays_inside_the_upstream_window() {
