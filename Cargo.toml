@@ -36,7 +36,6 @@ anyhow = "1"
 schemars = "1"
 openssl = { version = "0.10", features = ["vendored"], optional = true }
 base64 = "0.22"
-flate2 = "1"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 keyring = "4.1"
 libc = "0.2"

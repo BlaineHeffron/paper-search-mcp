@@ -68,6 +68,7 @@ fn discovery_is_listed_and_off_by_default() {
                 json!({"query":"x","sources":["openaire","Elicit"]}),
             ),
             tool("get_paper", json!({"id":"openaire:x"})),
+            tool("index_paper", json!({"id":"elicit:x"})),
         ],
     );
     let tools = replies[0]["result"]["tools"].as_array().unwrap();
@@ -90,6 +91,7 @@ fn discovery_is_listed_and_off_by_default() {
     assert!(error(&replies[3]).contains("openaire: disabled"));
     assert!(error(&replies[3]).contains("elicit: disabled"));
     assert!(error(&replies[4]).contains("openaire: disabled"));
+    assert!(error(&replies[5]).contains("elicit: disabled"));
 }
 
 #[test]
@@ -119,10 +121,7 @@ fn enabled_providers_report_cost_keys_and_outages() {
             tool("search_papers", json!({"query":"x"})),
             tool("search_papers", json!({"query":"x","sources":["elicit"]})),
             tool("get_paper", json!({"id":"openaire:x"})),
-            tool(
-                "index_paper",
-                json!({"id":"openaire:x","source":"openaire"}),
-            ),
+            tool("index_paper", json!({"id":"openaire:x"})),
             tool("index_from_query", json!({"query":"x","source":"openaire"})),
         ],
     );

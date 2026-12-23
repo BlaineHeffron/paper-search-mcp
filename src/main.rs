@@ -42,7 +42,9 @@ struct DiscoverParams {
     input: String,
     #[schemars(description = "1 to 100 (default 10)")]
     limit: Option<u32>,
-    #[schemars(description = "Pass next_offset from the previous page")]
+    #[schemars(
+        description = "Pass next_offset from the previous page. Only searches and scite_citations have pages"
+    )]
     offset: Option<u32>,
     #[schemars(
         description = "Must be true for LKM and for starting Edison jobs. Set it only after the user has accepted the cost"
@@ -343,10 +345,8 @@ impl PaperSearchServer {
         let invalid = |message: String| Err(McpError::invalid_params(message, None));
         let (limit, offset) = (params.limit.unwrap_or(10), params.offset.unwrap_or(0));
         let input = params.input.trim();
-        if input.is_empty() || !(1..=100).contains(&limit) || offset > 1_000_000 {
-            return invalid(
-                "Provide a nonempty input, limit 1 to 100, offset up to 1000000".into(),
-            );
+        if input.is_empty() || !(1..=100).contains(&limit) {
+            return invalid("Provide a nonempty input, limit 1 to 100".into());
         }
         if !self.config.should_enable_source(provider) {
             return invalid(format!(
@@ -637,12 +637,13 @@ impl PaperSearchServer {
         Parameters(params): Parameters<IndexPaperParams>,
     ) -> Result<CallToolResult, McpError> {
         let mut paper = None;
-        let mut failure = params
-            .source
-            .as_deref()
-            .and_then(|t| search::disabled(t, &self.sources));
+        // Other prefixes keep asking every source.
+        let target_source = params.source.as_deref().or_else(|| {
+            source_from_prefixed_id(&params.id).filter(|s| search::REPORTED.contains(s))
+        });
+        let mut failure = target_source.and_then(|t| search::disabled(t, &self.sources));
         for src in self.sources.iter() {
-            if let Some(ref target) = params.source {
+            if let Some(target) = target_source {
                 if !src.name().eq_ignore_ascii_case(target) {
                     continue;
                 }
@@ -655,7 +656,7 @@ impl PaperSearchServer {
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!("Source {} failed: {}", src.name(), e);
-                    if params.source.is_some() && search::REPORTED.contains(&src.name()) {
+                    if target_source.is_some() && search::REPORTED.contains(&src.name()) {
                         failure = Some(format!("{}: {e}", src.name()));
                     }
                     continue;
@@ -707,12 +708,16 @@ impl PaperSearchServer {
             }
         }
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+        let mut text = format!(
             "Indexed {} of {} papers from query: {}",
             indexed,
             papers.len(),
             params.query
-        ))]))
+        );
+        if !failures.is_empty() {
+            text += &format!("\nUnavailable: {}", failures.join("; "));
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(description = "Find open-access PDF URL for a paper via Unpaywall (requires DOI)")]

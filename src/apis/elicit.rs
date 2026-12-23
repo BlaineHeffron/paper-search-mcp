@@ -79,7 +79,13 @@ impl PaperSource for ElicitClient {
             .as_array()
             .ok_or_else(|| SourceError::Parse("Missing Elicit papers".into()))?;
         // A record without a title or any ID cannot be checked, so it is dropped.
-        Ok(papers.iter().filter_map(paper).collect())
+        let found: Vec<_> = papers.iter().filter_map(paper).collect();
+        if found.is_empty() && !papers.is_empty() {
+            return Err(SourceError::Parse(
+                "no Elicit record has a title and an ID".into(),
+            ));
+        }
+        Ok(found)
     }
 
     async fn get_paper(&self, _: &str) -> Result<Option<PaperResult>, SourceError> {

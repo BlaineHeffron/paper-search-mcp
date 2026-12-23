@@ -218,7 +218,7 @@ pub async fn discovery_json(
             e.into()
         }
     };
-    let response = request.send().await.map_err(failed)?;
+    let mut response = request.send().await.map_err(failed)?;
     let status = response.status();
     if !status.is_success() {
         let why = match status.as_u16() {
@@ -246,11 +246,40 @@ pub async fn discovery_json(
             .unwrap_or_default();
         return Err(SourceError::Api(format!("{status}: {why}{wait}")));
     }
-    let mut text = response.text().await.map_err(failed)?;
-    if let Some(secret) = secret {
-        text = text.replace(secret, "[redacted]");
+    let mut raw = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        raw.extend_from_slice(&chunk);
+        if raw.len() > MAX_RESPONSE_BYTES {
+            return Err(SourceError::Api("response is too large".into()));
+        }
     }
-    serde_json::from_str(&text).map_err(|_| SourceError::Parse("response is not JSON".into()))
+    let mut body = serde_json::from_slice(&raw)
+        .map_err(|_| SourceError::Parse("response is not JSON".into()))?;
+    if let Some(secret) = secret {
+        scrub(&mut body, secret);
+    }
+    Ok(body)
+}
+
+const MAX_RESPONSE_BYTES: usize = 32 << 20;
+
+/// Removes `secret` from every decoded string and key, however the JSON escaped it.
+pub fn scrub(value: &mut serde_json::Value, secret: &str) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => *s = s.replace(secret, "[redacted]"),
+        Value::Array(items) => items.iter_mut().for_each(|v| scrub(v, secret)),
+        Value::Object(map) => {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(k, mut v)| {
+                    scrub(&mut v, secret);
+                    (k.replace(secret, "[redacted]"), v)
+                })
+                .collect();
+        }
+        _ => {}
+    }
 }
 
 /// Serves recorded responses on loopback: each request goes to the first route whose
@@ -324,7 +353,8 @@ mod tests {
             ("/429", "HTTP/1.1 429 Too Many Requests\r\nretry-after: 300\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
             ("/302", "HTTP/1.1 302 Found\r\nlocation: /echo\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
             ("/html", "HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nsk-test"),
-            ("/echo", r#"{"you sent":"sk-test"}"#),
+            ("/echo", r#"{"you sent":["sk-\u0074est"],"sk-test":1}"#),
+            ("/big", Box::leak(format!("[{}]", " ".repeat(MAX_RESPONSE_BYTES)).into_boxed_str())),
         ])
         .await;
         let http = discovery_client().unwrap();
@@ -342,6 +372,7 @@ mod tests {
             ("/429", "rate limited, retry after 300 s"),
             ("/302", "redirect not followed"),
             ("/html", "not JSON"),
+            ("/big", "too large"),
         ] {
             let error = get(path).await.unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
@@ -350,10 +381,13 @@ mod tests {
         }
         assert_eq!(
             seen.lock().unwrap().len(),
-            7,
+            8,
             "the redirect was not followed"
         );
-        assert_eq!(get("/echo").await.unwrap()["you sent"], "[redacted]");
+        assert_eq!(
+            get("/echo").await.unwrap(),
+            serde_json::json!({"you sent":["[redacted]"],"[redacted]":1})
+        );
     }
 
     #[tokio::test]

@@ -6,17 +6,26 @@ use serde_json::Value;
 
 const URL: &str = "https://api.openaire.eu/graph/v3/research-products";
 
-#[derive(Default)]
-pub struct OpenAireClient(reqwest::Client);
+pub struct OpenAireClient {
+    base: String,
+}
+
+impl Default for OpenAireClient {
+    fn default() -> Self {
+        Self { base: URL.into() }
+    }
+}
 
 impl OpenAireClient {
+    fn get(&self) -> Result<reqwest::RequestBuilder, SourceError> {
+        Ok(super::discovery_client()?.get(&self.base))
+    }
+
     async fn publications(
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<Vec<PaperResult>, SourceError> {
-        let request = request
-            .query(&[("type", "publication")])
-            .timeout(std::time::Duration::from_secs(25));
+        let request = request.query(&[("type", "publication")]);
         let body = super::discovery_json(request, None).await?;
         let results = body["results"]
             .as_array()
@@ -90,8 +99,7 @@ impl PaperSource for OpenAireClient {
         options: &SearchOptions,
     ) -> Result<Vec<PaperResult>, SourceError> {
         let mut req = self
-            .0
-            .get(URL)
+            .get()?
             .query(&[("search", query)])
             .query(&[("pageSize", max_results.clamp(1, 100))]);
         for (name, date) in [
@@ -118,7 +126,7 @@ impl PaperSource for OpenAireClient {
             return Ok(None);
         };
         let papers = self
-            .publications(self.0.get(URL).query(&[("id", key), ("pageSize", "1")]))
+            .publications(self.get()?.query(&[("id", key), ("pageSize", "1")]))
             .await?;
         Ok(papers.into_iter().find(|p| p.id == id))
     }
@@ -128,6 +136,20 @@ impl PaperSource for OpenAireClient {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn redirects_are_an_outage() {
+        let (base, seen) = super::super::fixture_server(vec![
+            ("search=moved", "HTTP/1.1 302 Found\r\nlocation: /?search=none\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            ("search=none", r#"{"results":[]}"#),
+        ]).await;
+        let client = OpenAireClient { base };
+        let options = SearchOptions::default();
+        assert!(client.search("none", 1, &options).await.unwrap().is_empty());
+        let moved = client.search("moved", 1, &options).await.unwrap_err();
+        assert!(moved.to_string().contains("redirect not followed"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
 
     #[test]
     fn keeps_graph_id_and_does_not_guess_among_versions() {

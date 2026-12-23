@@ -1,5 +1,5 @@
 //! Explicit single-provider discovery. Output is a lead to check against the paper.
-use super::{discovery_client, discovery_json, is_doi, SourceError};
+use super::{discovery_client, discovery_json, is_doi, scrub, SourceError};
 use serde_json::{json, Value};
 
 #[derive(
@@ -44,6 +44,15 @@ impl Operation {
 
     pub fn may_charge(self) -> bool {
         self.provider() == "lkm" || matches!(self, EdisonLiterature | EdisonPrecedent)
+    }
+
+    /// The last offset to send, 0 for operations without pages.
+    fn max_offset(self) -> u32 {
+        match self {
+            LkmClaims | LkmReasoning => 2000,
+            OrkgSearch | SciteCitations => 1_000_000,
+            _ => 0,
+        }
     }
 
     fn evidence(self) -> &'static str {
@@ -92,6 +101,12 @@ async fn run_at(
     };
     if matches!(op, SciteTally | SciteCitations) && !is_doi(input) {
         return Err(bad("a DOI such as 10.1038/nature12373"));
+    }
+    if offset > op.max_offset() {
+        return Err(SourceError::Api(match op.max_offset() {
+            0 => "this operation has no pages, omit offset".into(),
+            max => format!("offset is limited to {max}"),
+        }));
     }
     let need_key = || key.ok_or_else(|| SourceError::MissingKey(op.provider().into()));
     let page = json!({"query":input, "limit":limit, "offset":offset});
@@ -150,7 +165,11 @@ async fn run_at(
             if body["data"]["has_more"] == true {
                 next_offset = Some(offset + limit);
             }
-            body["data"].take()
+            let mut data = body["data"].take();
+            if let LkmTrace | LkmGraph = op {
+                data["identity_check"] = identity(op, input, &data);
+            }
+            data
         }
         OrkgSearch | OrkgComparison => {
             let request = if op == OrkgSearch {
@@ -225,19 +244,34 @@ async fn run_at(
                     .as_array()
                     .ok_or_else(|| SourceError::Parse("Missing scite citations".into()))?;
                 // limit and offset count citing papers, not citation statements.
-                next_offset = body["metadata"]["distinctSourceCount"]
+                let meta = &body["metadata"];
+                next_offset = meta["distinctSourceCount"]
                     .as_u64()
                     .filter(|n| *n > u64::from(offset + limit))
+                    .filter(|_| {
+                        meta["maxPaginationOffset"]
+                            .as_u64()
+                            .is_none_or(|max| u64::from(offset + limit) <= max)
+                    })
                     .map(|_| offset + limit);
                 let rows = citations
                     .iter()
                     .map(|c| {
-                        let source = c["source"].as_str().ok_or_else(|| {
-                            SourceError::Parse("scite citation without source".into())
-                        })?;
+                        let source =
+                            c["source"].as_str().filter(|s| is_doi(s)).ok_or_else(|| {
+                                SourceError::Parse("scite citation without a source DOI".into())
+                            })?;
+                        if !c["target"]
+                            .as_str()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(input))
+                        {
+                            return Err(SourceError::Parse(
+                                "scite citation targets another DOI".into(),
+                            ));
+                        }
                         Ok(
                             json!({"id":c["id"], "source_doi":source, "target_doi":c["target"],
-                            "source_url":format!("https://doi.org/{source}"),
+                            "source_url":doi_url(source),
                             "source_title":body["papers"][source]["title"], "stance":c["type"],
                             "confidence":c["typeConfidence"], "section":c["section"]}),
                         )
@@ -284,12 +318,66 @@ async fn run_at(
             }
         }
     };
+    let next_offset = next_offset.filter(|n| *n <= op.max_offset());
+    let mut results = results;
+    if let Some(key) = key {
+        scrub(&mut results, key);
+    }
     Ok(
         json!({"provider":op.provider(), "operation":op, "evidence":op.evidence(),
         "results":results, "next_offset":next_offset}),
     )
 }
 
+fn doi_url(doi: &str) -> String {
+    let mut url = reqwest::Url::parse("https://doi.org").unwrap();
+    url.path_segments_mut().unwrap().extend(doi.split('/'));
+    url.into()
+}
+
+/// Compares the paper or claim LKM returned with the one requested. LKM does not document
+/// where a graph carries its paper metadata, so every ID outside the graph itself counts.
+fn identity(op: Operation, input: &str, data: &Value) -> Value {
+    fn collect(value: &Value, field: &str, found: &mut Vec<String>) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|v| collect(v, field, found)),
+            Value::Object(map) => {
+                for (k, v) in map.iter().filter(|(k, _)| *k != "graph") {
+                    match v.as_str() {
+                        Some(id) if k == field => found.push(id.into()),
+                        _ => collect(v, field, found),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut returned = Vec::new();
+    if op == LkmTrace {
+        returned.extend(data["claim"]["id"].as_str().map(str::to_owned));
+    } else {
+        let field = if is_doi(input) { "doi" } else { "paper_id" };
+        collect(&data["items"], field, &mut returned);
+    }
+    let same = |id: &String| {
+        let id = ["https://doi.org/", "paper:"]
+            .iter()
+            .find_map(|p| id.strip_prefix(p))
+            .unwrap_or(id);
+        id.eq_ignore_ascii_case(input)
+    };
+    let status = if returned.is_empty() {
+        "UNVERIFIED: the reply does not say which record this is"
+    } else if returned.iter().all(same) {
+        "IDs match. The content can still belong to another paper"
+    } else {
+        "MISMATCH: the reply names another record. Do not attribute it to the requested one"
+    };
+    json!({"requested":input, "returned":returned, "status":status})
+}
+
+/// Reads v0.1, which edison-client marks as deprecated but which holds the answer inline.
+/// v0.2 returns a link to an unspecified storage host, and that is not followed.
 async fn edison_task(
     http: &reqwest::Client,
     base: &str,
@@ -297,36 +385,19 @@ async fn edison_task(
     id: &str,
 ) -> Result<Value, SourceError> {
     let request = http
-        .get(format!("{base}/v0.2/trajectories/{id}"))
+        .get(format!("{base}/v0.1/trajectories/{id}"))
         .query(&[("history", false), ("lite", false)])
         .bearer_auth(token);
     let task = discovery_json(request, Some(token)).await?;
     let status = task["status"]
         .as_str()
         .ok_or_else(|| SourceError::Parse("Edison task has no status".into()))?;
-    let frame = &task["environment_frame"];
-    let mut state = frame["state"].clone();
-    // v0.2 keeps the state in object storage behind a presigned URL, often gzipped.
-    if let (true, Some(url)) = (state.is_null(), frame["download_url"].as_str()) {
-        if url.split(':').next() != base.split(':').next() {
-            return Err(SourceError::Api("Edison state URL is not HTTPS".into()));
-        }
-        let raw = http
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        let parsed = if raw.starts_with(&[0x1f, 0x8b]) {
-            let cap = std::io::Read::take(flate2::read::GzDecoder::new(&raw[..]), 64 << 20);
-            serde_json::from_reader(cap)
-        } else {
-            serde_json::from_slice(&raw)
-        };
-        state = parsed.map_err(|_| SourceError::Parse("Unreadable Edison state".into()))?;
+    let answer = &task["environment_frame"]["state"]["state"]["response"]["answer"];
+    if status == "success" && answer["answer"].is_null() {
+        return Err(SourceError::Parse(
+            "Edison job succeeded but the reply has no answer, read it on the Edison site".into(),
+        ));
     }
-    let answer = &state["state"]["response"]["answer"];
     // The full record names users and accessors, so only these fields leave.
     Ok(
         json!({"task_id":id, "status":status, "job":task["crow"], "query":task["task"],
@@ -350,7 +421,14 @@ mod tests {
             (r#"{"paper_id":"9"}"#, r#"{"code":0,"data":{}}"#),
         ])
         .await;
-        let call = |op, input| run_at(&base, op, Some("k"), input, 2, 4);
+        let call = |op, input| {
+            let offset = if matches!(op, LkmClaims | LkmReasoning) {
+                4
+            } else {
+                0
+            };
+            run_at(&base, op, Some("sk-test"), input, 2, offset)
+        };
         let found = call(LkmClaims, "x").await.unwrap();
         assert_eq!(found["results"]["variables"][0]["id"], "gcn_1");
         assert_eq!(found["results"]["papers"]["paper:9"]["doi"], "10.1234/a");
@@ -360,7 +438,10 @@ mod tests {
             .unwrap()
             .contains("not quotations"));
         let sent = seen.lock().unwrap()[0].clone();
-        assert!(sent.contains("authorization: Bearer k") && sent.contains(r#""scopes":["claim"]"#));
+        assert!(
+            sent.contains("authorization: Bearer sk-test")
+                && sent.contains(r#""scopes":["claim"]"#)
+        );
         assert!(sent.contains(r#""offset":4"#) && sent.contains(r#""limit":2"#));
         assert!(call(LkmReasoning, "x").await.unwrap()["next_offset"].is_null());
         assert_eq!(
@@ -423,12 +504,12 @@ mod tests {
             ("GET /tallies/10.1234/a%3Fb ", r#"{"doi":"10.1234/A?b","total":3,"supporting":1,"contradicting":1,"mentioning":1,"unclassified":0}"#),
             ("GET /tallies/10.1234/wrong ", r#"{"doi":"10.1234/other","total":3}"#),
             ("GET /api_partner/citations/citing/10.1234/a?limit=1&offset=1&papers=true ", r#"{"metadata":{"totalCitationCount":5,"distinctSourceCount":3},"citations":[
-                {"id":1,"source":"10.1/s","target":"10.1234/a","type":"supporting","section":"results"},
-                {"id":2,"source":"10.1/s","target":"10.1234/a","type":"contradicting","typeConfidence":0.9}],
-                "papers":{"10.1/s":{"doi":"10.1/s","title":"S"}}}"#),
+                {"id":1,"source":"10.1234/s","target":"10.1234/a","type":"supporting","section":"results"},
+                {"id":2,"source":"10.1234/s","target":"10.1234/a","type":"contradicting","typeConfidence":0.9}],
+                "papers":{"10.1234/s":{"doi":"10.1234/s","title":"S"}}}"#),
         ])
         .await;
-        let tally = run_at(&base, SciteTally, Some("k"), "10.1234/a?b", 1, 0)
+        let tally = run_at(&base, SciteTally, Some("sk-test"), "10.1234/a?b", 1, 0)
             .await
             .unwrap();
         assert_eq!(tally["results"]["contradicting"], 1);
@@ -437,7 +518,7 @@ mod tests {
         assert!(wrong.unwrap_err().to_string().contains("another DOI"));
         let absent = run_at(&base, SciteTally, None, "10.1234/absent", 1, 0).await;
         assert!(absent.unwrap_err().to_string().contains("no record"));
-        let found = run_at(&base, SciteCitations, Some("k"), "10.1234/a", 1, 1)
+        let found = run_at(&base, SciteCitations, Some("sk-test"), "10.1234/a", 1, 1)
             .await
             .unwrap();
         let rows = &found["results"]["citations"];
@@ -455,9 +536,9 @@ mod tests {
         let (base, seen) = fixture_server(vec![
             ("POST /auth/login ", r#"{"access_token":"jwt"}"#),
             ("POST /v0.1/crows ", r#"{"trajectory_id":"t-1"}"#),
-            ("GET /v0.2/trajectories/t-1?", r#"{"status":"success","crow":"job-futurehouse-paperqa3","task":"q","user":"someone@example.org","environment_frame":{"state":{"state":{"response":{"answer":{"answer":"A","formatted_answer":"A [1]","has_successful_answer":true}}}}}}"#),
-            ("GET /v0.2/trajectories/t-2?", r#"{"status":"in progress","crow":"job-futurehouse-paperqa3","task":"q"}"#),
-            ("GET /v0.2/trajectories/t-3?", r#"{"status":"success","environment_frame":{"state":null,"download_url":"ftp://x/y"}}"#),
+            ("GET /v0.1/trajectories/t-1?", r#"{"status":"success","crow":"job-futurehouse-paperqa3","task":"q","user":"someone@example.org","environment_frame":{"state":{"state":{"response":{"answer":{"answer":"A sk-\u0074est \u006awt","formatted_answer":"A [1]","has_successful_answer":true}}}}}}"#),
+            ("GET /v0.1/trajectories/t-2?", r#"{"status":"in progress","crow":"job-futurehouse-paperqa3","task":"q"}"#),
+            ("GET /v0.1/trajectories/t-3?", r#"{"status":"success","environment_frame":{"state":null,"download_url":"https://storage.example/y"}}"#),
         ])
         .await;
         let call = |op, input| run_at(&base, op, Some("sk-test"), input, 1, 0);
@@ -468,6 +549,7 @@ mod tests {
         assert!(!sent.contains("sk-test"));
         let done = call(EdisonTask, "t-1").await.unwrap();
         assert_eq!(done["results"]["formatted_answer"], "A [1]");
+        assert_eq!(done["results"]["answer"], "A [redacted] [redacted]");
         assert!(!done.to_string().contains("someone@"));
         let pending = call(EdisonTask, "t-2").await.unwrap();
         assert_eq!(pending["results"]["status"], "in progress");
@@ -476,44 +558,97 @@ mod tests {
             .await
             .unwrap_err()
             .to_string()
-            .contains("not HTTPS"));
+            .contains("no answer"));
+    }
+
+    #[test]
+    fn identity_flags_wrong_and_missing_ids() {
+        let graph = |doi: Value| json!({"items":[{"paper":{"doi":doi}, "graph":{"nodes":[{"doi":"10.1234/cited"}]}}]});
+        for (op, input, data, expected) in [
+            (
+                LkmGraph,
+                "10.1234/a",
+                graph(json!("https://doi.org/10.1234/A")),
+                "IDs match",
+            ),
+            (LkmGraph, "10.1234/a", graph(json!("10.1234/b")), "MISMATCH"),
+            (LkmGraph, "10.1234/a", graph(Value::Null), "UNVERIFIED"),
+            (
+                LkmGraph,
+                "9",
+                json!({"items":[{"paper_id":"paper:9"}]}),
+                "IDs match",
+            ),
+            (
+                LkmTrace,
+                "gcn_1",
+                json!({"claim":{"id":"gcn_2"}}),
+                "MISMATCH",
+            ),
+            (LkmTrace, "gcn_1", json!({"claim":{}}), "UNVERIFIED"),
+        ] {
+            let check = identity(op, input, &data);
+            assert!(
+                check["status"].as_str().unwrap().starts_with(expected),
+                "{check}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn edison_reads_gzipped_state_without_the_token() {
-        use std::io::Write;
-        let state = br#"{"state":{"response":{"answer":{"answer":"A"}}}}"#;
-        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gzip.write_all(state).unwrap();
-        let gzip = gzip.finish().unwrap();
-        let store = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = store.local_addr().unwrap();
-        let served = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let (mut sock, _) = store.accept().await.unwrap();
-            let mut buf = vec![0; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let head = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                gzip.len()
+    async fn scite_rejects_citations_of_another_paper() {
+        for row in [
+            r#"{"source":"10.1234/s","target":"10.1234/other"}"#,
+            r#"{"source":"10.1234/s"}"#,
+            r#"{"source":"not a doi","target":"10.1234/a"}"#,
+            r#"{"target":"10.1234/a"}"#,
+        ] {
+            let reply = format!(r#"{{"metadata":{{}},"citations":[{row}]}}"#);
+            let (base, _) = fixture_server(vec![(
+                "GET /api_partner",
+                Box::leak(reply.into_boxed_str()),
+            )])
+            .await;
+            let found = run_at(&base, SciteCitations, Some("sk-test"), "10.1234/a", 1, 0).await;
+            assert!(
+                found.unwrap_err().to_string().contains("scite citation"),
+                "{row}"
             );
-            sock.write_all(head.as_bytes()).await.unwrap();
-            sock.write_all(&gzip).await.unwrap();
-            String::from_utf8_lossy(&buf[..n]).to_string()
-        });
-        let task = format!(
-            r#"{{"status":"success","environment_frame":{{"state":null,"download_url":"http://{address}/s?sig=x"}}}}"#
+        }
+        assert_eq!(
+            doi_url("10.1234/a?b#c"),
+            "https://doi.org/10.1234/a%3Fb%23c"
         );
-        let (base, _) = fixture_server(vec![
-            ("POST /auth/login ", r#"{"access_token":"jwt"}"#),
-            ("GET /v0.2/", Box::leak(task.into_boxed_str())),
-        ])
+    }
+
+    #[tokio::test]
+    async fn offsets_stay_inside_what_each_provider_serves() {
+        let (base, seen) = fixture_server(vec![(
+            "POST /search ",
+            r#"{"code":0,"data":{"variables":[],"has_more":true}}"#,
+        )])
         .await;
-        let done = run_at(&base, EdisonTask, Some("k"), "t", 1, 0)
+        for (op, input, offset) in [
+            (LkmClaims, "q", 2001),
+            (LkmTrace, "gcn_1", 1),
+            (LkmGraph, "9", 1),
+            (OrkgComparison, "R1", 1),
+            (SciteTally, "10.1234/a", 1),
+            (EdisonLiterature, "q", 1),
+            (EdisonTask, "t", 1),
+        ] {
+            let refused = run_at(&base, op, Some("sk-test"), input, 10, offset).await;
+            assert!(
+                refused.unwrap_err().to_string().contains("offset"),
+                "{op:?}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+        let last = run_at(&base, LkmClaims, Some("sk-test"), "q", 10, 2000)
             .await
             .unwrap();
-        assert_eq!(done["results"]["answer"], "A");
-        assert!(!served.await.unwrap().contains("authorization"));
+        assert!(last["next_offset"].is_null());
+        assert_eq!(last["results"]["has_more"], true);
     }
 
     #[tokio::test]
