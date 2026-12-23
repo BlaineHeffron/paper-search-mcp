@@ -64,7 +64,8 @@ Configuration is read from environment variables.
 | Variable | Purpose |
 | --- | --- |
 | `PAPER_SEARCH_DATA_DIR` | Directory for the local paper index. Defaults to `.paper-search` in the user's home directory. |
-| `PAPER_SEARCH_SOURCES` | Optional comma-separated source allowlist, for example `arxiv,inspire,ads`. viXra and aiXiv are disabled by default; include `vixra` or `aixiv` in this list to opt in. aiXiv has no search API, so queries filter its most recent 200 public submissions locally. |
+| `PAPER_SEARCH_OPENSCHOLAR_PORT` | Optional local TCP port for an existing [OpenScholar peS2o retriever](https://github.com/AkariAsai/OpenScholar/tree/main/retriever/api). Only `search_passages` uses this port. |
+| `PAPER_SEARCH_SOURCES` | Optional comma-separated source allowlist, for example `arxiv,inspire,ads`. OpenAIRE, viXra and aiXiv are disabled by default. To use the latter two, include `vixra` or `aixiv` in this list to opt in. aiXiv has no search API, so queries filter its most recent 200 public submissions locally. |
 | `SEMANTIC_SCHOLAR_API_KEY` | Optional Semantic Scholar API key. Without it, Semantic Scholar remains enabled but rate-limited. |
 | `ADS_API_KEY` | NASA ADS API key. ADS is disabled unless this is set. |
 | `OPENALEX_EMAIL` | Optional OpenAlex polite-pool email. |
@@ -103,6 +104,20 @@ paper-search
 
 `search_papers`
 : Searches enabled sources, deduplicates results, and applies ranking. Supports `query`, `sources`, `max_results`, `sort`, `date_from`, and `date_to`.
+
+Add `openaire` to `PAPER_SEARCH_SOURCES` alongside the sources you want to keep. For example, `arxiv,openalex,openaire` enables three paper sources. [OpenAIRE Graph](https://graph.openaire.eu/docs/next/apis/graph-api/research-products/examples/) searches publications only. Pass the full returned `openaire:` ID to `get_paper`. Records with multiple DOIs retain their graph ID and leave the DOI empty. A labelled description may be broader than an abstract.
+
+`search_passages`
+: Searches one explicitly named provider for text passages. Supply `query`, `source` and optionally `max_results` (1–20, default 5). The source allowlist applies. No automatic fallback, synthesis or indexing occurs. Check the paper before using a passage as evidence.
+
+- `openscholar` sends the query to the [OpenScholar retrieval server](https://github.com/AkariAsai/OpenScholar/blob/main/retriever/api/serve_pes2o.py) at `http://127.0.0.1:<port>/search`. Run a compatible server with its own peS2o index separately. Only the configured loopback port is allowed. Each result retains its peS2o ID, text and original score. The port setting indicates configuration only. The server may log queries.
+- `semantic_scholar` sends the query to the [Semantic Scholar snippet API](https://api.semanticscholar.org/api-docs/graph) using the existing optional API key. Each result keeps the paper record (including corpus ID), text, score and available section, kind and offsets. Rate limits surface as errors.
+
+Example arguments for a public topic
+
+```json
+{"source":"openscholar","query":"neutron lifetime beam and bottle discrepancy","max_results":3}
+```
 
 `get_paper`
 : Retrieves metadata for a single paper. Pass a prefixed ID and optionally force a source. When a `doi:` lookup without a forced `source` has no abstract, the enabled sources that look papers up by DOI (DOAJ, Europe PMC, Semantic Scholar, DataCite) are asked for the same DOI and the first abstract found is returned, ending with `[abstract from <source>]`.

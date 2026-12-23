@@ -15,6 +15,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
+    pub openscholar_port: Option<std::num::NonZeroU16>,
     pub semantic_scholar_api_key: Option<String>,
     pub ads_api_key: Option<String>,
     pub openalex_email: Option<String>,
@@ -86,6 +87,7 @@ impl Config {
 
         Self {
             data_dir,
+            openscholar_port: env_opt("PAPER_SEARCH_OPENSCHOLAR_PORT").and_then(|s| s.parse().ok()),
             semantic_scholar_api_key,
             ads_api_key,
             openalex_email,
@@ -127,6 +129,9 @@ impl Config {
         }
         if should_enable("hexagon") {
             sources.push(Arc::new(apis::hexagon::HexagonClient::new()));
+        }
+        if should_enable("openaire") {
+            sources.push(Arc::new(apis::openaire::OpenAireClient::default()));
         }
         if should_enable("vixra") {
             sources.push(Arc::new(apis::vixra::VixraClient::new()));
@@ -263,6 +268,20 @@ impl Config {
                 note: "No API key required".into(),
             },
             SourceStatus {
+                name: "openaire".into(),
+                enabled: self.should_enable_source("openaire"),
+                note: "OpenAIRE Graph publications, opt in with PAPER_SEARCH_SOURCES".into(),
+            },
+            SourceStatus {
+                name: "openscholar".into(),
+                enabled: self.openscholar_port.is_some(),
+                note: if self.openscholar_port.is_some() {
+                    "Local peS2o retriever configured, search_passages only".into()
+                } else {
+                    "Disabled: set PAPER_SEARCH_OPENSCHOLAR_PORT to a valid local port".into()
+                },
+            },
+            SourceStatus {
                 name: "semantic_scholar".into(),
                 enabled: true,
                 note: if self.semantic_scholar_api_key.is_some() {
@@ -362,9 +381,9 @@ impl Config {
         statuses
     }
 
-    fn should_enable_source(&self, name: &str) -> bool {
+    pub fn should_enable_source(&self, name: &str) -> bool {
         if self.enabled_source_names.is_empty() {
-            return !matches!(name, "vixra" | "aixiv");
+            return !matches!(name, "vixra" | "aixiv" | "openaire");
         }
 
         self.enabled_source_names.contains(&name.to_lowercase())
@@ -404,6 +423,7 @@ mod tests {
         Config {
             data_dir: PathBuf::from(".paper-search-test"),
             semantic_scholar_api_key: None,
+            openscholar_port: None,
             ads_api_key: None,
             openalex_email: None,
             openalex_api_key: None,
@@ -446,6 +466,32 @@ mod tests {
             .unwrap();
         assert!(status.enabled);
         assert!(status.note.contains("Example University"));
+    }
+
+    #[test]
+    fn openscholar_is_passage_only_and_respects_the_filter() {
+        let enabled = |c: &Config| {
+            c.source_status()
+                .iter()
+                .any(|s| s.name == "openscholar" && s.enabled)
+        };
+        let mut config = config_with_sources(&[]);
+        assert!(!enabled(&config));
+        config.openscholar_port = std::num::NonZeroU16::new(8000);
+        assert!(enabled(&config));
+        assert!(!built_source_names(&config).contains(&"openscholar".to_string()));
+        config.enabled_source_names = vec!["arxiv".into()];
+        assert!(!enabled(&config));
+        assert!(!config.should_enable_source("openscholar"));
+    }
+
+    #[test]
+    fn openaire_is_opt_in() {
+        assert!(!built_source_names(&config_with_sources(&[])).contains(&"openaire".to_string()));
+        assert_eq!(
+            built_source_names(&config_with_sources(&["openaire"])),
+            ["openaire"]
+        );
     }
 
     #[test]

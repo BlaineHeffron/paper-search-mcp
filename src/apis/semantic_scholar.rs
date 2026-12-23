@@ -81,6 +81,41 @@ impl SemanticScholarClient {
         Ok(out)
     }
 
+    pub async fn passages(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, SourceError> {
+        let request = self
+            .client
+            .get(format!("{}/snippet/search", self.base))
+            .timeout(std::time::Duration::from_secs(30))
+            .query(&[
+                ("query", query),
+                ("limit", &limit.to_string()),
+                (
+                    "fields",
+                    "snippet.text,snippet.snippetKind,snippet.section,snippet.snippetOffset",
+                ),
+            ]);
+        let body: serde_json::Value = self
+            .add_auth(request)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let hits = body["data"]
+            .as_array()
+            .ok_or_else(|| SourceError::Parse("Missing Semantic Scholar snippets".into()))?;
+        hits.iter().take(limit).map(|hit| {
+            let snippet = &hit["snippet"];
+            super::passages::check_hit(&hit["paper"]["corpusId"], &snippet["text"])?;
+            Ok(serde_json::json!({"paper":hit["paper"], "text":snippet["text"], "score":hit["score"],
+                "section":snippet["section"], "offset":snippet["snippetOffset"], "kind":snippet["snippetKind"]}))
+        }).collect()
+    }
+
     fn add_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.api_key {
             Some(key) => req.header("x-api-key", key),
@@ -236,6 +271,26 @@ impl PaperSource for SemanticScholarClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn passages_keep_paper_and_locator_together() {
+        let (base, _) = super::super::fixture_server(vec![
+            ("/snippet/search?query=a+b&limit=1", r#"{"data":[{"paper":{"corpusId":"42"},"snippet":{"text":"hello","snippetOffset":{"start":2,"end":7}}}]}"#),
+            ("query=missing", r#"{"data":[{"snippet":{"text":"unattributed"}}]}"#),
+            ("query=empty", r#"{"data":[]}"#)
+        ]).await;
+        let client = SemanticScholarClient {
+            base,
+            ..SemanticScholarClient::new(None)
+        };
+        let hits = client.passages("a b", 1).await.unwrap();
+        assert_eq!(hits[0]["paper"]["corpusId"], "42");
+        assert_eq!(hits[0]["offset"]["start"], 2);
+        assert_eq!(hits[0]["text"], "hello");
+        assert!(client.passages("missing", 1).await.is_err());
+        assert!(client.passages("empty", 1).await.unwrap().is_empty());
+        assert!(client.passages("unknown", 1).await.is_err());
+    }
 
     #[tokio::test]
     async fn citations_page_until_limit_and_report_total() {

@@ -25,6 +25,17 @@ use index::LocalIndex;
 // ── Parameter structs ───────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct PassageParams {
+    query: String,
+    #[schemars(
+        description = "Required provider: openscholar (local peS2o) or semantic_scholar (external)"
+    )]
+    source: String,
+    #[schemars(description = "Passage count, 1 to 20 (default 5)")]
+    max_results: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SearchPapersParams {
     #[schemars(description = "Search query string")]
     query: String,
@@ -253,6 +264,56 @@ impl PaperSearchServer {
             institutional_retriever,
             institutional_session_fallback_status: Arc::new(institutional_session_fallback_status),
         })
+    }
+
+    #[tool(
+        description = "Search passages via a single explicit provider. Results are leads to verify against the source. No synthesis or indexing."
+    )]
+    async fn search_passages(
+        &self,
+        Parameters(params): Parameters<PassageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let query = params.query.trim();
+        let limit = params.max_results.unwrap_or(5);
+        let source = params.source.as_str();
+        if query.is_empty() || !(1..=20).contains(&limit) {
+            return Err(McpError::invalid_params(
+                "Provide a nonempty query and 1 to 20 results",
+                None,
+            ));
+        }
+        if !self.config.should_enable_source(source) {
+            return Err(McpError::invalid_params(
+                "Source disabled by PAPER_SEARCH_SOURCES",
+                None,
+            ));
+        }
+        let hits = match source {
+            "openscholar" => {
+                let port = self.config.openscholar_port.ok_or_else(|| {
+                    McpError::invalid_params(
+                        "Set PAPER_SEARCH_OPENSCHOLAR_PORT for the local peS2o retriever",
+                        None,
+                    )
+                })?;
+                apis::passages::openscholar(port.get(), query, limit).await
+            }
+            "semantic_scholar" => {
+                apis::semantic_scholar::SemanticScholarClient::new(
+                    self.config.semantic_scholar_api_key.clone(),
+                )
+                .passages(query, limit)
+                .await
+            }
+            _ => {
+                return Err(McpError::invalid_params(
+                    "Choose openscholar or semantic_scholar",
+                    None,
+                ))
+            }
+        }
+        .map_err(|e| McpError::internal_error(format!("{source}: {e}"), None))?;
+        json_result(&serde_json::json!({"source":source,"results":hits}))
     }
 
     #[tool(description = "List available paper sources and their status")]
@@ -928,8 +989,8 @@ impl ServerHandler for PaperSearchServer {
             .with_server_info(Implementation::from_build_env())
             .with_instructions(
                 "Search, index, and retrieve scientific papers across open journals. \
-                 Supports arXiv, INSPIRE-HEP, Semantic Scholar, OpenAlex, CrossRef, \
-                 NASA ADS, Europe PMC, DOAJ, Hexagon, DataCite (datasets, only when named in sources), and opt-in viXra and aiXiv. Local hybrid search with \
+                 Supports arXiv, INSPIRE-HEP, Semantic Scholar, OpenAlex and CrossRef. \
+                 Passage search supports Semantic Scholar and local OpenScholar. Paper sources also include NASA ADS, Europe PMC, DOAJ, Hexagon, DataCite (datasets, only when named in sources), and opt-in OpenAIRE, viXra and aiXiv. Local hybrid search with \
                  BM25 + SPECTER2 embeddings. Can create browser-mediated institutional \
                  access URLs when a library proxy is configured; credentials never pass \
                  through the MCP server.",
@@ -969,6 +1030,8 @@ fn source_from_prefixed_id(id: &str) -> Option<&'static str> {
         Some("europepmc")
     } else if id.starts_with("doaj:") {
         Some("doaj")
+    } else if id.starts_with("openaire:") {
+        Some("openaire")
     } else if id.starts_with("datacite:") {
         Some("datacite")
     } else if id.starts_with("vixra:") {
@@ -1137,6 +1200,7 @@ mod tests {
             Some("crossref")
         );
         assert_eq!(source_from_prefixed_id("pmid:12345"), Some("europepmc"));
+        assert_eq!(source_from_prefixed_id("openaire:sample"), Some("openaire"));
         assert_eq!(source_from_prefixed_id("openalex:W123"), Some("openalex"));
         assert_eq!(
             source_from_prefixed_id("datacite:10.5281/zenodo.4382343"),
