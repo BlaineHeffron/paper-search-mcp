@@ -64,9 +64,14 @@ Configuration is read from environment variables.
 | Variable | Purpose |
 | --- | --- |
 | `PAPER_SEARCH_DATA_DIR` | Directory for the local paper index. Defaults to `.paper-search` in the user's home directory. |
-| `PAPER_SEARCH_SOURCES` | Optional comma-separated source allowlist, for example `arxiv,inspire,ads`. viXra and aiXiv are disabled by default; include `vixra` or `aixiv` in this list to opt in. aiXiv has no search API, so queries filter its most recent 200 public submissions locally. |
+| `PAPER_SEARCH_OPENSCHOLAR_PORT` | Optional local TCP port for an existing [OpenScholar peS2o retriever](https://github.com/AkariAsai/OpenScholar/tree/main/retriever/api). Only `search_passages` uses this port. |
+| `PAPER_SEARCH_SOURCES` | Optional comma-separated source allowlist, for example `arxiv,inspire,ads`. OpenAIRE, Elicit, LKM, ORKG, scite, Edison, viXra and aiXiv are off unless named here (`openaire`, `elicit`, `lkm`, `orkg`, `scite`, `edison`, `vixra`, `aixiv`). Setting this list turns off every source it leaves out. aiXiv has no search API, so queries filter its most recent 200 public submissions locally. |
 | `SEMANTIC_SCHOLAR_API_KEY` | Optional Semantic Scholar API key. Without it, Semantic Scholar remains enabled but rate-limited. |
 | `ADS_API_KEY` | NASA ADS API key. ADS is disabled unless this is set. |
+| `ELICIT_API_KEY` | Elicit API key (Pro plan or above) for `search_papers`. |
+| `BOHR_ACCESS_KEY` | Bohrium AccessKey for the LKM operations of `discover`. |
+| `SCITE_API_KEY` | scite API key for `scite_citations`. `scite_tally` needs none. |
+| `EDISON_API_KEY` | Edison platform API key for the Edison operations of `discover`. |
 | `OPENALEX_EMAIL` | Optional OpenAlex polite-pool email. |
 | `UNPAYWALL_EMAIL` | Enables the `get_pdf_url` tool through Unpaywall. |
 | `PAPER_SEARCH_INSTITUTION_NAME` | Optional display name for browser-mediated institutional access. |
@@ -103,6 +108,41 @@ paper-search
 
 `search_papers`
 : Searches enabled sources, deduplicates results, and applies ranking. Supports `query`, `sources`, `max_results`, `sort`, `date_from`, and `date_to`.
+
+Add `openaire` to `PAPER_SEARCH_SOURCES` alongside the sources you want to keep. For example, `arxiv,openalex,openaire` enables three paper sources. [OpenAIRE Graph](https://graph.openaire.eu/docs/next/apis/graph-api/research-products/examples/) searches publications only. Pass the full returned `openaire:` ID to `get_paper`. Records with multiple DOIs retain their graph ID and leave the DOI empty. A labelled description may be broader than an abstract.
+
+Elicit runs only when it is in `PAPER_SEARCH_SOURCES` and also named in `sources`. If OpenAIRE or Elicit fails, or is named while off, the call returns an error when there are no other results, or a second text block starting `Unavailable:` when there are. Other sources still log failures to stderr only.
+
+`search_passages`
+: Searches one explicitly named provider for text passages. Supply `query`, `source` and optionally `max_results` (1–20, default 5). The source allowlist applies. No automatic fallback, synthesis or indexing occurs. Check the paper before using a passage as evidence.
+
+- `openscholar` sends the query to the [OpenScholar retrieval server](https://github.com/AkariAsai/OpenScholar/blob/main/retriever/api/serve_pes2o.py) at `http://127.0.0.1:<port>/search`. Run a compatible server with its own peS2o index separately. Only the configured loopback port is allowed. Each result retains its peS2o ID, text and original score. The port setting indicates configuration only. The server may log queries.
+- `semantic_scholar` sends the query to the [Semantic Scholar snippet API](https://api.semanticscholar.org/api-docs/graph) using the existing optional API key. Each result keeps the paper record (including corpus ID), text, score and available section, kind and offsets. Rate limits surface as errors.
+
+Example arguments for a public topic
+
+```json
+{"source":"openscholar","query":"neutron lifetime beam and bottle discrepancy","max_results":3}
+```
+
+`discover`
+: Calls one opt-in provider for extracted claims, reasoning graphs, structured comparisons, citation stance or literature synthesis. Supply `operation` and `input`, optionally `limit` and `offset`. There is no fallback to another provider and nothing is indexed. Each reply names the provider and what kind of evidence it is. See [discovery sources](docs/discovery-sources.md) for access, limits and what has been tested.
+
+| Operation | `input` | Needs |
+| --- | --- | --- |
+| `lkm_claims`, `lkm_reasoning` | query | `BOHR_ACCESS_KEY`, `confirm_charge` |
+| `lkm_trace` | `gcn_` conclusion ID from an LKM result | `BOHR_ACCESS_KEY`, `confirm_charge` |
+| `lkm_graph` | DOI or numeric LKM paper ID | `BOHR_ACCESS_KEY`, `confirm_charge` |
+| `orkg_search` | words in the comparison title | nothing |
+| `orkg_comparison` | ORKG comparison ID | nothing |
+| `scite_tally` | DOI | nothing |
+| `scite_citations` | DOI | `SCITE_API_KEY` with citation access |
+| `edison_literature`, `edison_precedent` | question | `EDISON_API_KEY`, `confirm_charge` |
+| `edison_task` | task ID | `EDISON_API_KEY` |
+
+```json
+{"operation":"orkg_search","input":"author name disambiguation","limit":5}
+```
 
 `get_paper`
 : Retrieves metadata for a single paper. Pass a prefixed ID and optionally force a source. When a `doi:` lookup without a forced `source` has no abstract, the enabled sources that look papers up by DOI (DOAJ, Europe PMC, Semantic Scholar, DataCite) are asked for the same DOI and the first abstract found is returned, ending with `[abstract from <source>]`.

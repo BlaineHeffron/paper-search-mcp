@@ -14,27 +14,43 @@ struct AggregatedPaper {
     ranking_date: Option<NaiveDate>,
 }
 
+/// Sources whose failures are returned to the caller, not only logged.
+pub const REPORTED: [&str; 2] = ["openaire", "elicit"];
+
+/// What to tell a caller that names a reported source which is not running.
+pub fn disabled(name: &str, sources: &[Arc<dyn PaperSource>]) -> Option<String> {
+    let name = name.to_lowercase();
+    (REPORTED.contains(&name.as_str()) && !sources.iter().any(|s| s.name() == name))
+        .then(|| format!("{name}: disabled or missing its API key, see list_sources"))
+}
+
 /// Perform federated search across multiple sources in parallel,
-/// deduplicate by DOI and title similarity, and rank.
+/// deduplicate by DOI and title similarity, and rank. Also returns the failures of
+/// reported sources, so that "unavailable" is not mistaken for "no matches".
 pub async fn federated_search(
     sources: &[Arc<dyn PaperSource>],
     query: &str,
     max_results: u32,
     source_filter: Option<&[String]>,
     options: &SearchOptions,
-) -> Vec<PaperResult> {
+) -> (Vec<PaperResult>, Vec<String>) {
+    let mut failures: Vec<String> = source_filter
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| disabled(name, sources))
+        .collect();
     let active_sources: Vec<_> = sources
         .iter()
         .filter(|s| {
             source_filter
                 .map(|f| f.iter().any(|name| name.eq_ignore_ascii_case(s.name())))
-                // Dataset records only on request
-                .unwrap_or(s.name() != "datacite")
+                // Dataset records and Elicit's paid plan only on request
+                .unwrap_or(!matches!(s.name(), "datacite" | "elicit"))
         })
         .collect();
 
     if active_sources.is_empty() {
-        return Vec::new();
+        return (Vec::new(), failures);
     }
 
     let per_source = (max_results * 3 / active_sources.len() as u32).max(10);
@@ -44,20 +60,32 @@ pub async fn federated_search(
             let source = Arc::clone(source);
             let query = query.to_string();
             let options = options.clone();
-            tokio::spawn(async move { source.search(&query, per_source, &options).await })
+            // Elicit caps results by plan, so ask for no more than the caller did.
+            let wanted = if source.name() == "elicit" {
+                max_results
+            } else {
+                per_source
+            };
+            tokio::spawn(async move { source.search(&query, wanted, &options).await })
         })
         .collect();
 
     let mut all_results = Vec::new();
-    for handle in futures {
+    for (handle, source) in futures.into_iter().zip(&active_sources) {
         match handle.await {
             Ok(Ok(results)) => all_results.push(results),
-            Ok(Err(e)) => tracing::warn!("Source search failed: {}", e),
+            Ok(Err(e)) => {
+                tracing::warn!("Source search failed: {}", e);
+                if REPORTED.contains(&source.name()) {
+                    failures.push(format!("{}: {e}", source.name()));
+                }
+            }
             Err(e) => tracing::warn!("Source task panicked: {}", e),
         }
     }
 
-    deduplicate_and_rank(all_results, max_results as usize, options)
+    let papers = deduplicate_and_rank(all_results, max_results as usize, options);
+    (papers, failures)
 }
 
 fn deduplicate_and_rank(
@@ -98,7 +126,8 @@ fn deduplicate_and_rank(
     let mut deduped: Vec<AggregatedPaper> = grouped
         .into_values()
         .filter_map(|mut item| {
-            item.ranking_date = choose_ranking_date(item.ranking_date, parse_rank_date(&item.canonical));
+            item.ranking_date =
+                choose_ranking_date(item.ranking_date, parse_rank_date(&item.canonical));
             if !matches_date_filter(item.ranking_date, options) {
                 return None;
             }
@@ -191,8 +220,7 @@ fn normalize_paper_dates(paper: &mut PaperResult) {
         .and_then(normalize_date_string)
         .or_else(|| {
             paper.year.and_then(|year| {
-                NaiveDate::from_ymd_opt(year as i32, 1, 1)
-                    .map(|d| d.format("%Y-%m-%d").to_string())
+                NaiveDate::from_ymd_opt(year as i32, 1, 1).map(|d| d.format("%Y-%m-%d").to_string())
             })
         })
     {
@@ -315,7 +343,9 @@ mod tests {
             title: title.to_string(),
             authors: vec![],
             abstract_text: None,
-            year: published_at.and_then(|s| s.get(..4)).and_then(|y| y.parse().ok()),
+            year: published_at
+                .and_then(|s| s.get(..4))
+                .and_then(|y| y.parse().ok()),
             source: "test".to_string(),
             doi: doi.map(|s| s.to_string()),
             arxiv_id: None,
@@ -327,20 +357,87 @@ mod tests {
         }
     }
 
+    struct Stub(&'static str, Option<PaperResult>);
+
+    #[async_trait::async_trait]
+    impl PaperSource for Stub {
+        fn name(&self) -> &str {
+            self.0
+        }
+        async fn search(
+            &self,
+            _: &str,
+            wanted: u32,
+            _: &SearchOptions,
+        ) -> Result<Vec<PaperResult>, crate::apis::SourceError> {
+            let down = || crate::apis::SourceError::Api("down".into());
+            let mut found = self.1.clone().ok_or_else(down)?;
+            found.citation_count = Some(wanted);
+            Ok(vec![found])
+        }
+        async fn get_paper(
+            &self,
+            _: &str,
+        ) -> Result<Option<PaperResult>, crate::apis::SourceError> {
+            Ok(None)
+        }
+    }
+
     #[tokio::test]
-    async fn test_datacite_is_skipped_unless_named() {
-        let sources: Vec<Arc<dyn PaperSource>> =
-            vec![Arc::new(crate::apis::datacite::DataCiteClient::new())];
+    async fn partial_outage_is_reported_beside_the_results() {
+        let hit = paper("arxiv:1", "Paper A", None, None, None);
+        let sources: Vec<Arc<dyn PaperSource>> = vec![
+            Arc::new(Stub("arxiv", Some(hit))),
+            Arc::new(Stub("crossref", None)),
+            Arc::new(Stub("openaire", None)),
+        ];
+        let (results, failures) =
+            federated_search(&sources, "x", 5, None, &SearchOptions::default()).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(failures, ["openaire: API error: down"]);
+    }
+
+    #[tokio::test]
+    async fn elicit_is_asked_for_no_more_than_the_caller_wants() {
+        for (name, wanted) in [("elicit", 2), ("arxiv", 10)] {
+            let hit = paper("x:1", "Paper A", None, None, None);
+            let sources: Vec<Arc<dyn PaperSource>> = vec![Arc::new(Stub(name, Some(hit)))];
+            let named = [name.to_string()];
+            let options = SearchOptions::default();
+            let (found, _) = federated_search(&sources, "x", 2, Some(&named), &options).await;
+            assert_eq!(found[0].citation_count, Some(wanted), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_datacite_and_elicit_are_skipped_unless_named() {
+        let sources: Vec<Arc<dyn PaperSource>> = vec![
+            Arc::new(crate::apis::datacite::DataCiteClient::new()),
+            Arc::new(crate::apis::elicit::ElicitClient::new("k".into())),
+        ];
         // No active source, so this returns without touching the network.
-        let results = federated_search(&sources, "yeast", 5, None, &SearchOptions::default()).await;
-        assert!(results.is_empty());
+        let (results, failures) =
+            federated_search(&sources, "yeast", 5, None, &SearchOptions::default()).await;
+        assert!(results.is_empty() && failures.is_empty());
     }
 
     #[test]
     fn test_dedup_by_doi_keeps_earliest_ranking_date() {
         let results = vec![vec![
-            paper("s2:1", "Paper A", Some("10.1234/a"), Some(10), Some("2024-03-15")),
-            paper("arxiv:1", "Paper A", Some("10.1234/a"), None, Some("2024-02-01")),
+            paper(
+                "s2:1",
+                "Paper A",
+                Some("10.1234/a"),
+                Some(10),
+                Some("2024-03-15"),
+            ),
+            paper(
+                "arxiv:1",
+                "Paper A",
+                Some("10.1234/a"),
+                None,
+                Some("2024-02-01"),
+            ),
         ]];
         let deduped = deduplicate_and_rank(results, 10, &SearchOptions::default());
         assert_eq!(deduped.len(), 1);
