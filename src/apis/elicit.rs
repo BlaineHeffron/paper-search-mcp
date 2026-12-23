@@ -1,5 +1,6 @@
 use super::{
-    discovery_client, discovery_json, is_doi, PaperResult, PaperSource, SearchOptions, SourceError,
+    discovery_client, discovery_json, doi_url, is_doi, PaperResult, PaperSource, SearchOptions,
+    SourceError,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -29,8 +30,9 @@ fn paper(p: &Value) -> Option<PaperResult> {
         id,
         title: text("title")?.into(),
         authors: p["authors"]
-            .as_array()?
-            .iter()
+            .as_array()
+            .into_iter()
+            .flatten()
             .filter_map(|a| a.as_str().map(str::to_owned))
             .collect(),
         abstract_text: text("abstract").map(str::to_owned),
@@ -38,10 +40,14 @@ fn paper(p: &Value) -> Option<PaperResult> {
         source: "elicit".into(),
         doi: doi.map(str::to_owned),
         arxiv_id: None,
-        url: p["urls"][0]
-            .as_str()
+        url: p["urls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|u| !u.trim().is_empty())
             .map(str::to_owned)
-            .or_else(|| doi.map(|d| format!("https://doi.org/{d}")))
+            .or_else(|| doi.map(doi_url))
             .unwrap_or_default(),
         pdf_url: text("fullTextUrl").map(str::to_owned),
         citation_count: p["citedByCount"].as_u64().and_then(|n| n.try_into().ok()),
@@ -80,6 +86,9 @@ impl PaperSource for ElicitClient {
             .ok_or_else(|| SourceError::Parse("Missing Elicit papers".into()))?;
         // A record without a title or any ID cannot be checked, so it is dropped.
         let found: Vec<_> = papers.iter().filter_map(paper).collect();
+        if found.len() < papers.len() {
+            tracing::warn!("Elicit: dropped {} records", papers.len() - found.len());
+        }
         if found.is_empty() && !papers.is_empty() {
             return Err(SourceError::Parse(
                 "no Elicit record has a title and an ID".into(),
@@ -104,6 +113,9 @@ mod tests {
         let (base, seen) = super::super::fixture_server(vec![("POST /search/papers ", r#"{"papers":[
             {"elicitId":"e1","title":"T","authors":["A"],"year":2025,"abstract":null,"doi":"10.1234/a","pmid":null,"venue":null,"citedByCount":3,"urls":[],"fullTextUrl":null},
             {"elicitId":null,"title":"U","authors":[],"year":null,"abstract":"x","doi":"10.bad/","pmid":"7","citedByCount":null,"urls":["https://example.org/u"]},
+            {"elicitId":"e2","title":"No authors","doi":"10.1234/a#b","urls":[null," "]},
+            {"elicitId":"e3","title":"Null authors","authors":null,"doi":null,"urls":["","https://example.org/v"]},
+            {"elicitId":"e4","title":null,"authors":["A"],"urls":[]},
             {"elicitId":null,"title":"No ID","authors":[],"doi":null,"pmid":null,"urls":[]}]}"#)]).await;
         let client = ElicitClient {
             key: "k".into(),
@@ -116,8 +128,10 @@ mod tests {
         let found = client.search("q", 5, &options).await.unwrap();
         assert_eq!(
             found.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            ["elicit:e1", "pmid:7"]
+            ["elicit:e1", "pmid:7", "elicit:e2", "elicit:e3"]
         );
+        assert_eq!(found[2].url, "https://doi.org/10.1234/a%23b");
+        assert_eq!(found[3].url, "https://example.org/v");
         assert_eq!(found[0].url, "https://doi.org/10.1234/a");
         assert!(found[0].abstract_text.is_none() && found[1].doi.is_none());
         let sent = seen.lock().unwrap()[0].clone();

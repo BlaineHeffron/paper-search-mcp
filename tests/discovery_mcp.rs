@@ -146,3 +146,63 @@ fn enabled_providers_report_cost_keys_and_outages() {
         "Elicit runs only when named"
     );
 }
+
+#[test]
+fn passages_check_source_bounds_and_configuration() {
+    let passages = |arguments| tool("search_passages", arguments);
+    let replies = call(
+        None,
+        &[],
+        &[
+            ("tools/list", json!({})),
+            passages(json!({"query":"x","source":"openscholar"})),
+            passages(json!({"query":"x","source":"arxiv"})),
+            passages(json!({"query":" ","source":"semantic_scholar"})),
+            passages(json!({"query":"x","source":"semantic_scholar","max_results":0})),
+            passages(json!({"query":"x","source":"semantic_scholar","max_results":21})),
+            passages(json!({"query":"x","source":"semantic_scholar"})),
+        ],
+    );
+    assert!(replies[0].to_string().contains("search_passages"));
+    for (reply, expected) in replies[1..].iter().zip([
+        "Set PAPER_SEARCH_OPENSCHOLAR_PORT",
+        "Choose openscholar or semantic_scholar",
+        "1 to 20 results",
+        "1 to 20 results",
+        "1 to 20 results",
+        "semantic_scholar: HTTP request failed",
+    ]) {
+        assert!(error(reply).contains(expected), "{reply}");
+    }
+
+    let replies = call(
+        Some("openscholar,elicit,scite"),
+        &[("PAPER_SEARCH_OPENSCHOLAR_PORT", "1")],
+        &[
+            passages(json!({"query":"x","source":"openscholar"})),
+            passages(json!({"query":"x","source":"semantic_scholar"})),
+            tool("search_papers", json!({"query":"x","sources":["elicit"]})),
+            tool(
+                "discover",
+                json!({"operation":"scite_tally","input":"10.1234/a","limit":0}),
+            ),
+            tool("discover", json!({"operation":"scite_tally","input":" "})),
+            tool(
+                "discover",
+                json!({"operation":"scite_tally","input":"10.1234/a","offset":1}),
+            ),
+            tool("list_sources", json!({})),
+        ],
+    );
+    for (reply, expected) in replies.iter().zip([
+        "openscholar: HTTP request failed",
+        "Source disabled by PAPER_SEARCH_SOURCES",
+        "elicit: disabled or missing its API key",
+        "limit 1 to 100",
+        "nonempty input",
+        "no pages",
+    ]) {
+        assert!(error(reply).contains(expected), "{reply}");
+    }
+    assert!(replies[6].to_string().contains("Needs ELICIT_API_KEY"));
+}

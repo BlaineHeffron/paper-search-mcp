@@ -55,7 +55,8 @@ Every result is a lead. Check it against the paper before using it as evidence.
 **Elicit**
 - Search has no paging and no ID lookup. Use the DOI with `get_paper`.
 - Records have a year but no full date. Year-only records are dated 1 January, so a `date_from` later in a year drops that year's records.
-- Records without a title or any identifier are dropped without a notice. If that leaves none, the call is an error.
+- Records without a title or any identifier are dropped, with a count on stderr only. If that leaves none, the call is an error.
+- Elicit is asked for at most `max_results` records, so dropped or duplicate records can leave fewer.
 - Reports, systematic reviews and research agents are not exposed.
 
 **Edison**
@@ -67,6 +68,7 @@ Every result is a lead. Check it against the paper before using it as evidence.
 
 **OpenAIRE**
 - Tokens are not supported, so the 60 requests an hour limit applies.
+- Search drops malformed records, noted on stderr only. If that leaves none, or an ID lookup returns a malformed record, the call is an error.
 
 ## Shared behaviour
 
@@ -76,6 +78,7 @@ Every result is a lead. Check it against the paper before using it as evidence.
 - In `discover` and `search_passages`, a missing or rejected key, exhausted quota, rate limit, timeout or unknown record is an error. Causes are named where the provider signals them by HTTP status.
 - LKM reports errors inside a successful reply, so its code and message are passed on.
 - In `search_papers`, OpenAIRE and Elicit failures are returned as described in the README. Other sources log failures only.
+- DOIs with a `.` or `..` path segment are refused, because URL handling would turn them into another DOI.
 - Redirects are not followed and replies over 32 MiB are refused. HTTP error pages are not quoted.
 - Keys are sent only to their provider. A key repeated in a reply is replaced with `[redacted]`.
 

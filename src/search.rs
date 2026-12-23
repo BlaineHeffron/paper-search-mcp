@@ -60,7 +60,13 @@ pub async fn federated_search(
             let source = Arc::clone(source);
             let query = query.to_string();
             let options = options.clone();
-            tokio::spawn(async move { source.search(&query, per_source, &options).await })
+            // Elicit caps results by plan, so ask for no more than the caller did.
+            let wanted = if source.name() == "elicit" {
+                max_results
+            } else {
+                per_source
+            };
+            tokio::spawn(async move { source.search(&query, wanted, &options).await })
         })
         .collect();
 
@@ -361,11 +367,13 @@ mod tests {
         async fn search(
             &self,
             _: &str,
-            _: u32,
+            wanted: u32,
             _: &SearchOptions,
         ) -> Result<Vec<PaperResult>, crate::apis::SourceError> {
             let down = || crate::apis::SourceError::Api("down".into());
-            self.1.clone().map(|p| vec![p]).ok_or_else(down)
+            let mut found = self.1.clone().ok_or_else(down)?;
+            found.citation_count = Some(wanted);
+            Ok(vec![found])
         }
         async fn get_paper(
             &self,
@@ -387,6 +395,18 @@ mod tests {
             federated_search(&sources, "x", 5, None, &SearchOptions::default()).await;
         assert_eq!(results.len(), 1);
         assert_eq!(failures, ["openaire: API error: down"]);
+    }
+
+    #[tokio::test]
+    async fn elicit_is_asked_for_no_more_than_the_caller_wants() {
+        for (name, wanted) in [("elicit", 2), ("arxiv", 10)] {
+            let hit = paper("x:1", "Paper A", None, None, None);
+            let sources: Vec<Arc<dyn PaperSource>> = vec![Arc::new(Stub(name, Some(hit)))];
+            let named = [name.to_string()];
+            let options = SearchOptions::default();
+            let (found, _) = federated_search(&sources, "x", 2, Some(&named), &options).await;
+            assert_eq!(found[0].citation_count, Some(wanted), "{name}");
+        }
     }
 
     #[tokio::test]

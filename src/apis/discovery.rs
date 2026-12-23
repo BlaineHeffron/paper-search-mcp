@@ -1,5 +1,5 @@
 //! Explicit single-provider discovery. Output is a lead to check against the paper.
-use super::{discovery_client, discovery_json, is_doi, scrub, SourceError};
+use super::{discovery_client, discovery_json, doi_url, is_doi, scrub, SourceError};
 use serde_json::{json, Value};
 
 #[derive(
@@ -124,7 +124,7 @@ async fn run_at(
                     http.post(format!("{base}/reasoning/search")).json(&page),
                     "reasoning_chains",
                 ),
-                LkmTrace if input.starts_with("gcn_") && id_like(input) => (
+                LkmTrace if input.strip_prefix("gcn_").is_some_and(id_like) => (
                     http.get(format!("{base}/claims/{input}/reasoning"))
                         .query(&[("format", "graph")])
                         .query(&[("max_chains", limit)]),
@@ -254,6 +254,13 @@ async fn run_at(
                             .is_none_or(|max| u64::from(offset + limit) <= max)
                     })
                     .map(|_| offset + limit);
+                let title = |source: &str| {
+                    let papers = body["papers"].as_object()?;
+                    let (_, paper) = papers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(source))?;
+                    Some(&paper["title"])
+                };
                 let rows = citations
                     .iter()
                     .map(|c| {
@@ -272,7 +279,7 @@ async fn run_at(
                         Ok(
                             json!({"id":c["id"], "source_doi":source, "target_doi":c["target"],
                             "source_url":doi_url(source),
-                            "source_title":body["papers"][source]["title"], "stance":c["type"],
+                            "source_title":title(source), "stance":c["type"],
                             "confidence":c["typeConfidence"], "section":c["section"]}),
                         )
                     })
@@ -327,12 +334,6 @@ async fn run_at(
         json!({"provider":op.provider(), "operation":op, "evidence":op.evidence(),
         "results":results, "next_offset":next_offset}),
     )
-}
-
-fn doi_url(doi: &str) -> String {
-    let mut url = reqwest::Url::parse("https://doi.org").unwrap();
-    url.path_segments_mut().unwrap().extend(doi.split('/'));
-    url.into()
 }
 
 /// Compares the paper or claim LKM returned with the one requested. LKM does not document
@@ -393,7 +394,11 @@ async fn edison_task(
         .as_str()
         .ok_or_else(|| SourceError::Parse("Edison task has no status".into()))?;
     let answer = &task["environment_frame"]["state"]["state"]["response"]["answer"];
-    if status == "success" && answer["answer"].is_null() {
+    if status == "success"
+        && !answer["answer"]
+            .as_str()
+            .is_some_and(|a| !a.trim().is_empty())
+    {
         return Err(SourceError::Parse(
             "Edison job succeeded but the reply has no answer, read it on the Edison site".into(),
         ));
@@ -506,7 +511,7 @@ mod tests {
             ("GET /api_partner/citations/citing/10.1234/a?limit=1&offset=1&papers=true ", r#"{"metadata":{"totalCitationCount":5,"distinctSourceCount":3},"citations":[
                 {"id":1,"source":"10.1234/s","target":"10.1234/a","type":"supporting","section":"results"},
                 {"id":2,"source":"10.1234/s","target":"10.1234/a","type":"contradicting","typeConfidence":0.9}],
-                "papers":{"10.1234/s":{"doi":"10.1234/s","title":"S"}}}"#),
+                "papers":{"10.1234/S":{"doi":"10.1234/s","title":"S"}}}"#),
         ])
         .await;
         let tally = run_at(&base, SciteTally, Some("sk-test"), "10.1234/a?b", 1, 0)
@@ -538,6 +543,8 @@ mod tests {
             ("POST /v0.1/crows ", r#"{"trajectory_id":"t-1"}"#),
             ("GET /v0.1/trajectories/t-1?", r#"{"status":"success","crow":"job-futurehouse-paperqa3","task":"q","user":"someone@example.org","environment_frame":{"state":{"state":{"response":{"answer":{"answer":"A sk-\u0074est \u006awt","formatted_answer":"A [1]","has_successful_answer":true}}}}}}"#),
             ("GET /v0.1/trajectories/t-2?", r#"{"status":"in progress","crow":"job-futurehouse-paperqa3","task":"q"}"#),
+            ("GET /v0.1/trajectories/t-4?", r#"{"status":"success","environment_frame":{"state":{"state":{"response":{"answer":{"answer":" "}}}}}}"#),
+            ("GET /v0.1/trajectories/t-5?", r#"{"status":"success","environment_frame":{"state":{"state":{"response":{"answer":{"answer":{}}}}}}}"#),
             ("GET /v0.1/trajectories/t-3?", r#"{"status":"success","environment_frame":{"state":null,"download_url":"https://storage.example/y"}}"#),
         ])
         .await;
@@ -554,11 +561,10 @@ mod tests {
         let pending = call(EdisonTask, "t-2").await.unwrap();
         assert_eq!(pending["results"]["status"], "in progress");
         assert!(pending["results"]["answer"].is_null());
-        assert!(call(EdisonTask, "t-3")
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("no answer"));
+        for id in ["t-3", "t-4", "t-5"] {
+            let error = call(EdisonTask, id).await.unwrap_err().to_string();
+            assert!(error.contains("no answer"), "{id}: {error}");
+        }
     }
 
     #[test]
@@ -615,10 +621,27 @@ mod tests {
                 "{row}"
             );
         }
-        assert_eq!(
-            doi_url("10.1234/a?b#c"),
-            "https://doi.org/10.1234/a%3Fb%23c"
-        );
+    }
+
+    #[tokio::test]
+    async fn scite_pages_stop_at_the_reported_maximum() {
+        let (base, _) = fixture_server(vec![(
+            "/10.1234/deep?",
+            r#"{"metadata":{"distinctSourceCount":90,"maxPaginationOffset":20},"citations":[]}"#,
+        )])
+        .await;
+        for (offset, next) in [(10, json!(20)), (20, Value::Null)] {
+            let found = run_at(
+                &base,
+                SciteCitations,
+                Some("sk-test"),
+                "10.1234/deep",
+                10,
+                offset,
+            )
+            .await;
+            assert_eq!(found.unwrap()["next_offset"], next);
+        }
     }
 
     #[tokio::test]
@@ -657,6 +680,8 @@ mod tests {
         for (op, input, expected) in [
             (LkmClaims, "q", "Missing API key: lkm"),
             (LkmTrace, "gcn_1/../x", "gcn_"),
+            (LkmTrace, "gcn_", "gcn_"),
+            (SciteTally, "10.1234/a/../b", "a DOI"),
             (LkmGraph, "10.bad/x", "a DOI or"),
             (SciteTally, "10.1234/a b", "a DOI"),
             (SciteCitations, "10.1234/a", "Missing API key: scite"),

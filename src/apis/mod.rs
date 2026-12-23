@@ -183,7 +183,8 @@ pub fn normalize_date_parts(parts: &[u32]) -> Option<String> {
     NaiveDate::from_ymd_opt(year, month, day).map(|d| d.format("%Y-%m-%d").to_string())
 }
 
-/// A DOI with a numeric registrant and a suffix without whitespace.
+/// A DOI with a numeric registrant and a suffix without whitespace. A suffix with a "." or
+/// ".." segment is refused, since URL builders drop those and would name another DOI.
 pub fn is_doi(s: &str) -> bool {
     s.strip_prefix("10.")
         .and_then(|rest| rest.split_once('/'))
@@ -194,7 +195,15 @@ pub fn is_doi(s: &str) -> bool {
                     .all(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
                 && !suffix.is_empty()
                 && !suffix.chars().any(|c| c.is_whitespace() || c.is_control())
+                && !suffix.split('/').any(|s| matches!(s, "." | ".."))
         })
+}
+
+/// The resolver link of a DOI that passed `is_doi`.
+pub fn doi_url(doi: &str) -> String {
+    let mut url = reqwest::Url::parse("https://doi.org").unwrap();
+    url.path_segments_mut().unwrap().extend(doi.split('/'));
+    url.into()
 }
 
 /// Follows no redirect: a key in a custom header or a body would go to the new host.
@@ -230,18 +239,11 @@ pub async fn discovery_json(
             429 => "rate limited",
             _ => "request failed",
         };
-        let wait = ["retry-after", "ratelimit-reset"]
-            .iter()
+        let wait = response
+            .headers()
+            .get("retry-after")
             .filter(|_| status.as_u16() == 429)
-            .find_map(|h| {
-                response
-                    .headers()
-                    .get(*h)?
-                    .to_str()
-                    .ok()?
-                    .parse::<u64>()
-                    .ok()
-            })
+            .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
             .map(|s| format!(", retry after {s} s"))
             .unwrap_or_default();
         return Err(SourceError::Api(format!("{status}: {why}{wait}")));
@@ -329,6 +331,8 @@ mod tests {
             "10.1038/nature12373",
             "10.1000.10/a(b)<c>;2-#",
             "10.12345/é",
+            "10.1234/a/b//c/",
+            "10.1234/a..b/.c",
         ] {
             assert!(is_doi(good), "{good}");
         }
@@ -339,8 +343,24 @@ mod tests {
             "10.1234/",
             "10.1234/a b",
             "doi:10.1234/a",
+            "10.1234/a/../b",
+            "10.1234/./b",
+            "10.1234/..",
         ] {
             assert!(!is_doi(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn doi_links_name_the_same_doi() {
+        for (doi, path) in [
+            ("10.1234/a?b#c", "10.1234/a%3Fb%23c"),
+            ("10.1234/a/b//c/", "10.1234/a/b//c/"),
+            ("10.1234/a/%2e%2E/b", "10.1234/a/%252e%252E/b"),
+            ("10.1234/a\\b", "10.1234/a%5Cb"),
+        ] {
+            assert!(is_doi(doi));
+            assert_eq!(doi_url(doi), format!("https://doi.org/{path}"));
         }
     }
 
@@ -349,8 +369,9 @@ mod tests {
         let (base, seen) = fixture_server(vec![
             ("/401", "HTTP/1.1 401 Unauthorized\r\ncontent-length: 7\r\nconnection: close\r\n\r\nsk-test"),
             ("/402", "HTTP/1.1 402 Payment Required\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
-            ("/403", "HTTP/1.1 403 Forbidden\r\nratelimit-reset: 9\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            ("/403", "HTTP/1.1 403 Forbidden\r\nretry-after: 9\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
             ("/429", "HTTP/1.1 429 Too Many Requests\r\nretry-after: 300\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            ("/slow", "HTTP/1.1 429 Too Many Requests\r\nratelimit-reset: 1798060000\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
             ("/302", "HTTP/1.1 302 Found\r\nlocation: /echo\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
             ("/html", "HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nsk-test"),
             ("/echo", r#"{"you sent":["sk-\u0074est"],"sk-test":1}"#),
@@ -370,6 +391,7 @@ mod tests {
             ("/403", "plan or key scope"),
             ("/404", "no record"),
             ("/429", "rate limited, retry after 300 s"),
+            ("/slow", "rate limited"),
             ("/302", "redirect not followed"),
             ("/html", "not JSON"),
             ("/big", "too large"),
@@ -381,7 +403,7 @@ mod tests {
         }
         assert_eq!(
             seen.lock().unwrap().len(),
-            8,
+            9,
             "the redirect was not followed"
         );
         assert_eq!(
